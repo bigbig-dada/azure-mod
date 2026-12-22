@@ -9,6 +9,8 @@ add_library(apmod_core STATIC
     src/ini_parser.cpp
     src/mod_store.cpp
     src/conflict_checker.cpp
+    src/hash_catalog.cpp
+    src/mod_index.cpp
 )
 target_include_directories(apmod_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include

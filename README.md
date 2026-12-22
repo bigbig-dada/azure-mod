@@ -40,4 +40,18 @@ apmod <mods_dir> list                 # 列出所有 Mod 及开关状态
 apmod <mods_dir> check                # 扫描已启用 Mod 的 .ini 冲突（有冲突退出码为 1）
 apmod <mods_dir> enable <mod_name>    # 启用 Mod（安全去除 DISABLED_ 前缀）
 apmod <mods_dir> disable <mod_name>   # 禁用 Mod（安全添加 DISABLED_ 前缀）
+apmod <mods_dir> scan [--catalog <file>] [--cache <file> | --no-cache]
+                                      # 增量扫描 Mod 库（资产计数、角色归类、健康状态与缓存命中）
+apmod <mods_dir> doctor [--catalog <file>] [--cache <file> | --no-cache]
+                                      # 健康诊断（断链资源、越界路径、空 Mod、过期 Hash、冲突）
+apmod <mods_dir> inspect <mod_name> [--catalog <file>] [--cache <file> | --no-cache]
+                                      # 查看单个 Mod 的 Override / Resource / Key / Constants 详情
+```
+
+Hash 角色映射表采用轻量竖线分隔格式（UTF-8，`#`/`;` 注释）：
+
+```text
+# hash | target | part | category | status (可选: active | deprecated:说明)
+1a2b3c4d | 今汐 | Body | Character
+deadbeef | 长离 | Weapon | Weapon | deprecated:2.1 已更新
 ```

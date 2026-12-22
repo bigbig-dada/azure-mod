@@ -1,16 +1,83 @@
 #include "apmod/conflict_checker.hpp"
+#include "apmod/hash_catalog.hpp"
+#include "apmod/mod_index.hpp"
 #include "apmod/mod_store.hpp"
 
 #include <iostream>
 #include <string>
 
-static void print_usage(const char* prog) {
+namespace fs = std::filesystem;
+
+namespace {
+
+void print_usage(const char* prog) {
     std::cerr << "Usage:\n"
               << "  " << prog << " <mods_dir> list\n"
               << "  " << prog << " <mods_dir> check\n"
               << "  " << prog << " <mods_dir> enable <mod_name>\n"
-              << "  " << prog << " <mods_dir> disable <mod_name>\n";
+              << "  " << prog << " <mods_dir> disable <mod_name>\n"
+              << "  " << prog << " <mods_dir> scan [--catalog <file>] [--cache <file> | --no-cache]\n"
+              << "  " << prog << " <mods_dir> doctor [--catalog <file>] [--cache <file> | --no-cache]\n"
+              << "  " << prog << " <mods_dir> inspect <mod_name> [--catalog <file>] [--cache <file> | --no-cache]\n";
 }
+
+struct CliIndexArgs {
+    apmod::HashCatalog catalog;
+    bool has_catalog = false;
+    apmod::IndexOptions options;
+};
+
+// Returns 0 on success, 1 on runtime error (printed to stderr), 2 on usage error.
+int parse_index_flags(int start_idx,
+                      int argc,
+                      char* argv[],
+                      const fs::path& mods_dir,
+                      CliIndexArgs& out) {
+    out.options.cache_path = apmod::default_cache_path(mods_dir);
+    out.options.use_cache = true;
+    bool saw_cache = false;
+    bool saw_no_cache = false;
+
+    for (int i = start_idx; i < argc; i++) {
+        std::string flag = argv[i];
+        if (flag == "--catalog") {
+            if (i + 1 >= argc) return 2;
+            auto cat_res = apmod::load_hash_catalog_file(argv[++i]);
+            if (!cat_res.ok) {
+                std::cerr << "Error: " << cat_res.error << "\n";
+                return 1;
+            }
+            for (auto& kv : cat_res.value.entries) {
+                out.catalog.entries[kv.first] = std::move(kv.second);
+            }
+            out.has_catalog = true;
+            out.options.catalog = &out.catalog;
+        } else if (flag == "--cache") {
+            if (i + 1 >= argc || saw_no_cache) return 2;
+            out.options.cache_path = argv[++i];
+            saw_cache = true;
+        } else if (flag == "--no-cache") {
+            if (saw_cache) return 2;
+            out.options.cache_path.clear();
+            out.options.use_cache = false;
+            saw_no_cache = true;
+        } else {
+            return 2;
+        }
+    }
+    return 0;
+}
+
+std::string join_strings(const std::vector<std::string>& items, const std::string& sep) {
+    std::string out;
+    for (size_t i = 0; i < items.size(); i++) {
+        if (i > 0) out += sep;
+        out += items[i];
+    }
+    return out;
+}
+
+} // namespace
 
 int main(int argc, char* argv[]) {
     if (argc < 3) {
@@ -18,7 +85,7 @@ int main(int argc, char* argv[]) {
         return 2;
     }
 
-    const std::filesystem::path mods_dir = argv[1];
+    const fs::path mods_dir = argv[1];
     const std::string cmd = argv[2];
 
     if (cmd == "list" && argc == 3) {
@@ -72,6 +139,180 @@ int main(int argc, char* argv[]) {
             return 1;
         }
         std::cout << status.message << "\n";
+        return 0;
+    }
+
+    if (cmd == "scan") {
+        CliIndexArgs args;
+        int rc = parse_index_flags(3, argc, argv, mods_dir, args);
+        if (rc == 2) {
+            print_usage(argv[0]);
+            return 2;
+        }
+        if (rc != 0) return rc;
+
+        auto res = apmod::index_mods_dir(mods_dir, args.options);
+        if (!res.ok) {
+            std::cerr << "Error: " << res.error << "\n";
+            return 1;
+        }
+
+        const auto& idx = res.value;
+        for (const auto& im : idx.mods) {
+            size_t ov = 0, res_cnt = 0, key_cnt = 0, const_cnt = 0;
+            for (const auto& doc : im.inis) {
+                ov += doc.overrides.size();
+                res_cnt += doc.resources.size();
+                key_cnt += doc.keybinds.size();
+                const_cnt += doc.constants.size();
+            }
+            std::cout << (im.info.enabled ? "[ON ]" : "[OFF]")
+                      << "[" << apmod::to_string(im.health) << "] "
+                      << im.info.name
+                      << "  target=" << (im.primary_target.empty() ? "-" : im.primary_target);
+            if (!im.category.empty()) std::cout << " (" << im.category << ")";
+            std::cout << "  ini=" << im.inis.size()
+                      << " ov=" << ov
+                      << " res=" << res_cnt
+                      << " key=" << key_cnt
+                      << " var=" << const_cnt;
+            if (!im.diagnostics.empty()) {
+                std::cout << "  issues=" << im.diagnostics.size();
+            }
+            std::cout << "\n";
+        }
+
+        int off_mods = idx.stats.total_mods - idx.stats.enabled_mods;
+        std::cout << "Summary: " << idx.stats.total_mods << " mod(s) (ON: " << idx.stats.enabled_mods
+                  << ", OFF: " << off_mods << "), " << idx.stats.ini_files << " .ini, "
+                  << idx.stats.error_count << " error(s), " << idx.stats.warning_count << " warning(s), "
+                  << idx.conflicts.size() << " conflict(s), cache=hit:" << idx.stats.cache_hits
+                  << "/miss:" << idx.stats.cache_misses << "\n";
+        return 0;
+    }
+
+    if (cmd == "doctor") {
+        CliIndexArgs args;
+        int rc = parse_index_flags(3, argc, argv, mods_dir, args);
+        if (rc == 2) {
+            print_usage(argv[0]);
+            return 2;
+        }
+        if (rc != 0) return rc;
+
+        auto res = apmod::index_mods_dir(mods_dir, args.options);
+        if (!res.ok) {
+            std::cerr << "Error: " << res.error << "\n";
+            return 1;
+        }
+
+        const auto& idx = res.value;
+        for (const auto& im : idx.mods) {
+            if (im.diagnostics.empty()) continue;
+            std::cout << (im.info.enabled ? "[ON ] " : "[OFF] ") << im.info.name;
+            if (!im.primary_target.empty()) std::cout << " (" << im.primary_target << ")";
+            std::cout << ":\n";
+            for (const auto& d : im.diagnostics) {
+                std::cout << "  [" << apmod::to_string(d.severity) << "]"
+                          << "[" << apmod::to_string(d.code) << "] ";
+                if (!d.rel_ini.empty()) std::cout << d.rel_ini << ": ";
+                std::cout << d.message << "\n";
+            }
+        }
+
+        std::cout << "Doctor: " << idx.stats.total_mods << " mod(s), "
+                  << idx.stats.error_count << " error(s), "
+                  << idx.stats.warning_count << " warning(s), "
+                  << idx.conflicts.size() << " conflict(s), cache=hit:"
+                  << idx.stats.cache_hits << "/miss:" << idx.stats.cache_misses << "\n";
+        return idx.stats.error_count == 0 ? 0 : 1;
+    }
+
+    if (cmd == "inspect" && argc >= 4) {
+        const std::string query = argv[3];
+        CliIndexArgs args;
+        int rc = parse_index_flags(4, argc, argv, mods_dir, args);
+        if (rc == 2) {
+            print_usage(argv[0]);
+            return 2;
+        }
+        if (rc != 0) return rc;
+
+        auto res = apmod::index_mods_dir(mods_dir, args.options);
+        if (!res.ok) {
+            std::cerr << "Error: " << res.error << "\n";
+            return 1;
+        }
+
+        const apmod::IndexedMod* found = nullptr;
+        for (const auto& im : res.value.mods) {
+            if (im.info.name == query) {
+                found = &im;
+                break;
+            }
+        }
+        if (!found) {
+            for (const auto& im : res.value.mods) {
+                if (im.info.display_name == query) {
+                    found = &im;
+                    break;
+                }
+            }
+        }
+        if (!found) {
+            std::cerr << "Error: mod not found: " << query << "\n";
+            return 1;
+        }
+
+        std::cout << "Mod: " << found->info.name
+                  << " (" << (found->info.enabled ? "ON" : "OFF")
+                  << ", health=" << apmod::to_string(found->health) << ")\n";
+        std::cout << "Targets: "
+                  << (found->targets.empty() ? "-" : join_strings(found->targets, ", "));
+        if (!found->category.empty()) std::cout << " [" << found->category << "]";
+        std::cout << "\n";
+        std::cout << "INI files: " << found->inis.size() << "\n";
+
+        for (const auto& doc : found->inis) {
+            std::cout << "  - " << doc.rel_ini
+                      << " (overrides=" << doc.overrides.size()
+                      << ", resources=" << doc.resources.size()
+                      << ", keybinds=" << doc.keybinds.size()
+                      << ", constants=" << doc.constants.size() << ")\n";
+            for (const auto& ov : doc.overrides) {
+                std::cout << "      [Override] " << ov.section << " hash=" << ov.hash;
+                if (!ov.first_index.empty()) std::cout << " first_index=" << ov.first_index;
+                std::cout << "\n";
+            }
+            for (const auto& r : doc.resources) {
+                std::cout << "      [Resource] " << r.section << " -> " << r.filename << "\n";
+            }
+            for (const auto& k : doc.keybinds) {
+                std::cout << "      [Key] " << k.section;
+                if (!k.key.empty()) std::cout << " key=" << k.key;
+                if (!k.back.empty()) std::cout << " back=" << k.back;
+                if (!k.type.empty()) std::cout << " type=" << k.type;
+                std::cout << "\n";
+            }
+            for (const auto& c : doc.constants) {
+                std::cout << "      [Const] " << c.name;
+                if (!c.default_value.empty()) std::cout << " = " << c.default_value;
+                if (c.is_persist) std::cout << " (persist)";
+                std::cout << "\n";
+            }
+        }
+
+        if (found->diagnostics.empty()) {
+            std::cout << "Diagnostics: none\n";
+        } else {
+            std::cout << "Diagnostics:\n";
+            for (const auto& d : found->diagnostics) {
+                std::cout << "  [" << apmod::to_string(d.severity) << "]"
+                          << "[" << apmod::to_string(d.code) << "] ";
+                if (!d.rel_ini.empty()) std::cout << d.rel_ini << ": ";
+                std::cout << d.message << "\n";
+            }
+        }
         return 0;
     }
 
