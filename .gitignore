@@ -1,0 +1,15 @@
+# Build outputs
+build/
+out/
+*.o
+*.a
+*.exe
+*.pdb
+*.ilk
+
+# IDE / OS
+.vs/
+.vscode/ipch/
+compile_commands.json
+.DS_Store
+Thumbs.db
