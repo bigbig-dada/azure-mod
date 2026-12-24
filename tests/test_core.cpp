@@ -1,6 +1,7 @@
 #include "apmod/conflict_checker.hpp"
 #include "apmod/hash_catalog.hpp"
 #include "apmod/ini_parser.hpp"
+#include "apmod/integrity.hpp"
 #include "apmod/mod_index.hpp"
 #include "apmod/mod_store.hpp"
 #include "apmod/player_log.hpp"
@@ -78,6 +79,29 @@ static void test_player_log() {
     CHECK(result.ok && result.value.major == 11 && result.value.line == 5);
     result = detect(dx11 + "Direct3D:\nVersion: Direct3D 12.0");
     CHECK(result.ok && result.value.major == 12 && result.value.line == 4);
+
+    auto live = [&](const std::string& log) {
+        write_text(path, log);
+        return apmod::detect_direct3d(path, apmod::LogMode::Live);
+    };
+    CHECK(!live("").ok);
+    CHECK(!live("Direct3D:\nVersion: Direct3D 12").ok);
+    CHECK(!live(dx12 + "GfxDevice: creat").ok);
+    CHECK(!live(dx12 + "GfxDevice: creating device\n").ok);
+    result = live(dx12 + dx11);
+    CHECK(result.ok && result.value.major == 11 && result.value.line == 4);
+    result = live(dx12);
+    CHECK(result.ok && result.value.major == 12 && result.value.line == 2);
+    std::atomic_bool stop{true};
+    for (auto mode : {apmod::LogMode::Offline, apmod::LogMode::Live}) {
+        const auto cancelled = apmod::detect_direct3d(path, mode, &stop);
+        CHECK(!cancelled.ok && cancelled.error.find("cancelled") != std::string::npos);
+    }
+    stop = false;
+    CHECK(apmod::detect_direct3d(path, apmod::LogMode::Offline, &stop).ok);
+    fs::resize_file(path, 8 * 1024 * 1024 + 1);
+    CHECK(!apmod::detect_direct3d(path, apmod::LogMode::Live).ok);
+    CHECK(apmod::detect_direct3d(path).ok);
 
     CHECK(!detect("").ok);
     CHECK(!detect("-force-d3d12\nD3D12 failed\nVersion: Direct3D 12.0\n").ok);
@@ -306,11 +330,176 @@ static void test_mod_store_and_dir_check() {
     CHECK(!apmod::set_mod_enabled(tmp.path, "../outside", true).ok);
 }
 
+static void test_mod_packages() {
+    TempDir tmp;
+    const auto mods = tmp.path / "Mods";
+    fs::create_directory(mods);
+    const std::string name = u8"星 空";
+    const auto source = tmp.path / "Downloads" / fs::u8path("DISABLED_" + name);
+    const auto installed = mods / source.filename();
+    const auto enabled = mods / fs::u8path(name);
+    const auto trash = mods / ".apmod-trash";
+    const auto saved = trash / enabled.filename();
+    const auto ini = source / "nested/main.INI";
+    const std::string content = "[ResourceMesh]\nfilename=..\\mesh.buf\n";
+    write_text(ini, content);
+    write_text(source / "mesh.buf", std::string("a\0b", 3));
+    write_text(source / "disabled_old/broken.ini", "[Resource]\nfilename=absent.buf\n");
+    fs::create_directory(source / "empty");
+
+    auto removed = apmod::list_removed_mods(mods);
+    CHECK(removed.ok && removed.value.empty() && !fs::exists(trash));
+    CHECK(apmod::install_mod(mods, source, true).ok);
+    CHECK(fs::is_empty(mods));
+    CHECK(apmod::install_mod(mods, source / "").ok);
+    CHECK(fs::is_regular_file(ini) && fs::is_regular_file(installed / "nested/main.INI"));
+    CHECK(fs::is_directory(installed / "empty") && !fs::exists(enabled));
+    CHECK(fs::exists(installed / "disabled_old/broken.ini"));
+    CHECK(!apmod::install_mod(mods, source).ok);
+    write_text(source / "mesh.buf", "changed");
+    CHECK(fs::file_size(installed / "mesh.buf") == 3);
+    CHECK(apmod::set_mod_enabled(mods, name, true, {true, true}).ok && !fs::exists(enabled));
+    CHECK(apmod::set_mod_enabled(mods, name, true, {false, true}).ok);
+    CHECK(!apmod::install_mod(mods, source).ok);
+    CHECK(apmod::uninstall_mod(mods, name, true).ok && !fs::exists(trash));
+    CHECK(apmod::uninstall_mod(mods, name).ok);
+    CHECK(!fs::exists(enabled) && fs::exists(saved / "mesh.buf"));
+    CHECK(apmod::list_mods(mods).value.empty());
+    CHECK(apmod::index_mods_dir(mods).value.mods.empty());
+    CHECK(apmod::list_removed_mods(mods).value == std::vector<std::string>{name});
+    CHECK(!apmod::set_mod_enabled(mods, ".apmod-trash", false).ok);
+    CHECK(!apmod::uninstall_mod(mods, ".apmod-trash").ok);
+    CHECK(!apmod::restore_mod(mods, "../Downloads").ok);
+    CHECK(apmod::restore_mod(mods, name, true).ok && !fs::exists(installed));
+    fs::create_directory(enabled);
+    CHECK(!apmod::restore_mod(mods, name).ok && fs::is_empty(enabled));
+    CHECK(!apmod::uninstall_mod(mods, name).ok && fs::exists(saved / "mesh.buf"));
+    fs::remove(enabled);
+    CHECK(apmod::restore_mod(mods, name).ok && fs::is_empty(trash));
+    CHECK(fs::file_size(installed / "mesh.buf") == 3);
+    CHECK(apmod::uninstall_mod(mods, installed.filename().u8string()).ok);
+    CHECK(apmod::restore_mod(mods, name).ok && !fs::exists(enabled));
+}
+
+static void test_rejected_packages() {
+    TempDir tmp;
+    const auto mods = tmp.path / "Mods";
+    const auto source = tmp.path / "Outfit";
+    fs::create_directory(mods);
+    fs::create_directory(source);
+    auto rejected = [&] {
+        CHECK(!apmod::install_mod(mods, source, true).ok);
+        CHECK(!apmod::install_mod(mods, source).ok);
+        CHECK(fs::is_empty(mods));
+    };
+    rejected();
+    write_text(source / "DISABLED_skip.ini", "[TextureOverride]\nhash=12345678\n");
+    rejected();
+    write_text(source / "mod.ini", "unrelated content");
+    rejected();
+    fs::create_directory(mods / ".apmod-install");
+    auto invalid = apmod::install_mod(mods, source);
+    CHECK(!invalid.ok && invalid.message.find("no supported INI") != std::string::npos);
+    CHECK(fs::remove(mods / ".apmod-install"));
+    write_text(tmp.path / "outside.buf", "outside");
+    write_text(source / "mod.ini", "[Resource]\nfilename=../outside.buf\n");
+    rejected();
+    write_text(source / "mod.ini", "[Resource]\nfilename=body.buf\n");
+    rejected();
+    write_text(source / "body.buf", "");
+    rejected();
+    write_text(source / "body.buf", "mesh");
+    CHECK(!apmod::install_mod(mods, mods).ok);
+    CHECK(!apmod::install_mod(mods, tmp.path).ok);
+    CHECK(!apmod::install_mod(mods, source / "body.buf").ok);
+    write_text(source / "sub/mod.ini", "[TextureOverride]\nhash=aabbccdd\n");
+    CHECK(!apmod::install_mod(source, source / "sub").ok);
+    CHECK(!fs::exists(source / "DISABLED_sub"));
+    CHECK(!apmod::uninstall_mod(mods, "../Outfit").ok);
+    CHECK(!apmod::restore_mod(mods, "Outfit").ok);
+#ifndef _WIN32
+    fs::create_symlink(tmp.path / "outside.buf", source / "link");
+    rejected();
+    fs::remove(source / "link");
+    fs::create_directory_symlink(source, source / "loop");
+    rejected();
+    fs::remove(source / "loop");
+    fs::create_directory_symlink(source, tmp.path / "Alias");
+    CHECK(!apmod::install_mod(mods, tmp.path / "Alias").ok);
+    CHECK(!apmod::install_mod(mods, tmp.path / "Alias" / ".").ok);
+    fs::create_symlink(tmp.path / "absent", mods / "DISABLED_Outfit");
+    CHECK(!apmod::install_mod(mods, source).ok);
+    CHECK(fs::is_symlink(mods / "DISABLED_Outfit"));
+    fs::remove(mods / "DISABLED_Outfit");
+    fs::create_directory_symlink(source, mods / ".apmod-trash");
+    fs::create_directory(mods / "Local");
+    CHECK(!apmod::uninstall_mod(mods, "Local").ok && fs::is_directory(mods / "Local"));
+    CHECK(!apmod::list_removed_mods(mods).ok && !fs::exists(source / "Local"));
+    CHECK(!apmod::restore_mod(mods, "Outfit").ok);
+#endif
+    write_text(mods / ".apmod-install" / "keep", "unrelated");
+    CHECK(!apmod::install_mod(mods, source).ok);
+    CHECK(fs::exists(mods / ".apmod-install" / "keep"));
+}
+
+static void test_integrity() {
+    TempDir tmp;
+    const auto mods = tmp.path / "Mods";
+    const auto baseline = tmp.path / fs::u8path(u8"文件 清单");
+    const auto hero = fs::u8path(u8"角色");
+    const auto mesh = mods / hero / "mesh.buf";
+    write_text(mesh, "abc");
+    write_text(mods / hero / ".hidden/inactive.ini", "");
+    write_text(mods / "DISABLED_Second/sub/body.buf", std::string(131073, '\0'));
+    write_text(mods / ".apmod-trash/Old/x", "ignored");
+    CHECK(!apmod::save_integrity(mods, mods / hero / "bad").ok);
+    CHECK(!apmod::save_integrity(mods, mods / "bad").ok);
+    apmod::IntegrityProgress progress;
+    progress.stop = true;
+    auto saved = apmod::save_integrity(mods, baseline, &progress);
+    CHECK(!saved.ok && saved.error.find("cancelled") != std::string::npos);
+    CHECK(progress.files == 0 && !fs::exists(baseline));
+    progress.stop = false;
+    saved = apmod::save_integrity(mods, baseline, &progress);
+    CHECK(saved.ok && saved.value == 3 && progress.files == 3);
+    CHECK(!apmod::save_integrity(mods, baseline).ok);
+    CHECK(apmod::set_mod_enabled(mods, "Second", true).ok);
+    progress.stop = true;
+    auto report = apmod::check_integrity(mods, baseline, &progress);
+    CHECK(!report.ok && report.error.find("cancelled") != std::string::npos && progress.files == 0);
+    progress.stop = false;
+    report = apmod::check_integrity(mods, baseline, &progress);
+    CHECK(report.ok && report.value.matches() && report.value.files == 3 && progress.files == 3);
+    const auto stamp = fs::last_write_time(mesh);
+    write_text(mesh, "abd");
+    fs::last_write_time(mesh, stamp);
+    fs::remove(mods / hero / ".hidden/inactive.ini");
+    write_text(mods / "Second/new.ini", "new");
+    report = apmod::check_integrity(mods, baseline);
+    CHECK(report.ok && !report.value.matches());
+    CHECK(report.value.modified == std::vector<std::string>{u8"角色/mesh.buf"});
+    CHECK(report.value.added == std::vector<std::string>{"Second/new.ini"});
+    CHECK(report.value.missing == std::vector<std::string>{u8"角色/.hidden/inactive.ini"});
+    fs::create_directory(mods / "DISABLED_Second");
+    CHECK(!apmod::check_integrity(mods, baseline).ok);
+    fs::remove(mods / "DISABLED_Second");
+#ifndef _WIN32
+    fs::create_directory_symlink(tmp.path, mods / hero / "outside");
+    CHECK(!apmod::save_integrity(mods, tmp.path / "linked").ok);
+    CHECK(!fs::exists(tmp.path / "linked"));
+    fs::remove(mods / hero / "outside");
+    fs::create_directory_symlink(mods, tmp.path / "alias");
+    CHECK(!apmod::save_integrity(mods, tmp.path / "alias/inside").ok);
+#endif
+    std::ofstream(baseline, std::ios::app | std::ios::binary) << 'x';
+    CHECK(!apmod::check_integrity(mods, baseline).ok);
+}
+
 static void test_presets() {
     TempDir tmp;
-    const auto data = tmp.path / "data";
+    const auto data = tmp.path / fs::u8path(u8"应用 数据");
 #ifdef _WIN32
-    CHECK(_putenv_s("APPDATA", data.string().c_str()) == 0);
+    CHECK(_wputenv_s(L"APPDATA", data.c_str()) == 0);
 #else
     CHECK(setenv("XDG_DATA_HOME", data.string().c_str(), 1) == 0);
 #endif
@@ -318,14 +507,17 @@ static void test_presets() {
     const std::string ini = "[TextureOverrideBody]\nhash = 1a2b3c4d\nmatch_first_index = 0\n";
     write_text(mods / "Alpha" / "a.ini", ini);
     write_text(mods / "disabledBeta" / "b.ini", ini);
-    auto empty = apmod::list_presets(mods);
-    CHECK(empty.ok && empty.value.empty());
+    bool can_undo = true;
+    auto empty = apmod::list_presets(mods, &can_undo);
+    CHECK(empty.ok && empty.value.empty() && !can_undo);
     CHECK(!fs::exists(data));
     CHECK(!apmod::save_preset(mods, "../unsafe").ok);
     CHECK(!apmod::save_preset(mods, "abc\nEND").ok);
     CHECK(!apmod::save_preset(tmp.path, "nested data").ok);
     CHECK(!apmod::undo_preset(mods).ok);
     CHECK(apmod::save_preset(mods, "First look").ok);
+    CHECK(!apmod::set_mod_enabled(mods, "Beta", true, {false, true}).ok);
+    CHECK(fs::exists(mods / "disabledBeta"));
     CHECK(apmod::set_mod_enabled(mods, "disabledBeta", true).ok);
     CHECK(apmod::save_preset(mods, "Both").ok);
     CHECK(apmod::set_mod_enabled(mods, "Alpha", false).ok);
@@ -339,9 +531,19 @@ static void test_presets() {
     CHECK(fs::exists(mods / "DISABLED_Alpha" / "a.ini"));
 
     write_text(mods / "New" / "new.ini", ini);
-    CHECK(!apmod::apply_preset(mods, "First look", true).ok);
+    CHECK(!apmod::apply_preset(mods, "First look", {true}).ok);
     write_text(mods / "New" / "new.ini", "[TextureOverrideBody]\nhash=1a2b3c4d\nmatch_first_index=1\n");
-    auto plan = apmod::apply_preset(mods, "First look", true);
+    const auto asset_ini = mods / "DISABLED_Alpha/mesh.ini";
+    write_text(asset_ini, "[Resource]\nfilename=../unsafe.buf\n");
+    auto unsafe = apmod::apply_preset(mods, "First look", {true});
+    CHECK(!unsafe.ok && unsafe.error.find("unsafe resource path") != std::string::npos);
+    write_text(asset_ini, "[Resource]\nfilename=missing.buf\n");
+    auto missing = apmod::apply_preset(mods, "First look");
+    CHECK(!missing.ok && missing.error.find("missing.buf") != std::string::npos);
+    CHECK(fs::exists(asset_ini) && fs::exists(mods / "Beta"));
+    CHECK(!apmod::set_mod_enabled(mods, "Alpha", true, {false, true}).ok);
+    fs::remove(asset_ini);
+    auto plan = apmod::apply_preset(mods, "First look", {true});
     CHECK(plan.ok && plan.value.size() == 2);
     if (plan.value.size() == 2) {
         CHECK(plan.value[0].from == "Beta" && plan.value[0].to == "disabledBeta");
@@ -349,18 +551,34 @@ static void test_presets() {
     }
     CHECK(fs::exists(mods / "Beta" / "b.ini"));
     CHECK(!apmod::undo_preset(mods).ok);
-    CHECK(apmod::apply_preset(mods, "First look").ok);
+    CHECK(!apmod::save_preset(mods, "First look", false).ok);
+    CHECK(apmod::set_mod_enabled(mods, "Beta", false).ok);
+    auto stale = apmod::apply_preset(mods, "First look", {false, true, &plan.value});
+    CHECK(!stale.ok && stale.error.find("preview") != std::string::npos);
+    CHECK(fs::exists(mods / "DISABLED_Alpha") && !apmod::undo_preset(mods).ok);
+    CHECK(apmod::set_mod_enabled(mods, "Beta", true).ok);
+    CHECK(apmod::apply_preset(mods, "First look", {false, true, &plan.value}).ok);
     CHECK(fs::exists(mods / "New" / "new.ini"));
     CHECK(fs::exists(mods / "Alpha" / "a.ini"));
     CHECK(fs::exists(mods / "disabledBeta" / "b.ini"));
     auto noop = apmod::apply_preset(mods, "First look");
     CHECK(noop.ok && noop.value.empty());
-    CHECK(apmod::undo_preset(mods, true).ok);
+    CHECK(apmod::list_presets(mods, &can_undo).ok && can_undo);
+    auto undo = apmod::undo_preset(mods, {true, true});
+    CHECK(undo.ok && undo.value.size() == 2);
+    write_text(mods / "disabledBeta" / "mesh.ini", "[Resource]\nfilename=gone.dds\n");
+    CHECK(apmod::undo_preset(mods, {true}).ok);
+    auto unsafe_undo = apmod::undo_preset(mods, {false, true, &undo.value});
+    CHECK(!unsafe_undo.ok && unsafe_undo.error.find("gone.dds") != std::string::npos);
+    CHECK(fs::exists(mods / "Alpha") && fs::exists(mods / "disabledBeta"));
+    fs::remove(mods / "disabledBeta" / "mesh.ini");
+    CHECK(!apmod::undo_preset(mods, {false, true, &plan.value}).ok);
     CHECK(apmod::set_mod_enabled(mods, "Alpha", false).ok);
     CHECK(!apmod::undo_preset(mods).ok);
     CHECK(fs::exists(mods / "disabledBeta" / "b.ini"));
     CHECK(apmod::set_mod_enabled(mods, "Alpha", true).ok);
-    CHECK(apmod::undo_preset(mods).ok);
+    CHECK(apmod::undo_preset(mods, {false, true, &undo.value}).ok);
+    CHECK(apmod::list_presets(mods, &can_undo).ok && !can_undo);
     CHECK(fs::exists(mods / "Beta" / "b.ini"));
     CHECK(fs::exists(mods / "DISABLED_Alpha" / "a.ini"));
     CHECK(!apmod::undo_preset(mods).ok);
@@ -379,6 +597,89 @@ static void test_presets() {
     CHECK(fs::exists(mods / "Beta"));
     auto other = apmod::list_presets(tmp.path / "detached");
     CHECK(other.ok && other.value.empty());
+}
+
+static void test_preset_backup() {
+    TempDir tmp;
+    const auto data = tmp.path / fs::u8path(u8"应用 数据");
+#ifdef _WIN32
+    CHECK(_wputenv_s(L"APPDATA", data.c_str()) == 0);
+#else
+    CHECK(setenv("XDG_DATA_HOME", data.string().c_str(), 1) == 0);
+#endif
+    const auto src = tmp.path / "Original";
+    const auto dst = tmp.path / "New";
+    const auto backup = tmp.path / fs::u8path(u8"组合 01.apbak");
+    const std::string name = u8"日常 A";
+    fs::create_directories(src / "A");
+    fs::create_directories(dst / "DISABLED_A");
+    CHECK(!apmod::backup_presets(src, backup).ok && !fs::exists(backup));
+    CHECK(apmod::save_preset(src, name).ok);
+    CHECK(apmod::set_mod_enabled(src, "A", false).ok);
+    CHECK(apmod::save_preset(src, "Off").ok);
+    CHECK(apmod::apply_preset(src, name).ok);
+    CHECK(!apmod::backup_presets(src, src / "forbidden").ok);
+    CHECK(apmod::backup_presets(src, backup).ok);
+    CHECK(!apmod::backup_presets(src, backup).ok);
+    CHECK(!apmod::check_integrity(src, backup).ok);
+    const auto file = fs::directory_iterator(data / "apmod")->path();
+    auto first = apmod::restore_presets(dst, backup, {false, true});
+    CHECK(first.ok && first.value.added == std::vector<std::string>({"Off", name}));
+    CHECK(first.value.kept.empty() && first.value.replaced.empty() && first.value.unchanged.empty());
+    CHECK(apmod::list_presets(dst).value.empty());
+    const auto different = tmp.path / "Other library";
+    fs::create_directory(different);
+    auto redirected = apmod::restore_presets(different, backup, {true, false, &first.value});
+    CHECK(!redirected.ok && redirected.error.find("preview") != std::string::npos);
+    CHECK(apmod::list_presets(different).value.empty());
+    const auto alternate = tmp.path / "other.apbak";
+    CHECK(apmod::save_preset(src, "Off").ok && apmod::backup_presets(src, alternate).ok);
+    auto swapped = apmod::restore_presets(dst, alternate, {true, false, &first.value});
+    CHECK(!swapped.ok && swapped.error.find("preview") != std::string::npos);
+    CHECK(apmod::list_presets(dst).value.empty());
+    CHECK(apmod::restore_presets(dst, backup, {false, false, &first.value}).ok);
+    CHECK(apmod::list_presets(dst).value == std::vector<std::string>({"Off", name}));
+    CHECK(!apmod::undo_preset(dst).ok && fs::is_directory(dst / "DISABLED_A"));
+    CHECK(apmod::apply_preset(dst, name).ok && fs::is_directory(dst / "A"));
+    CHECK(apmod::save_preset(dst, "Local only").ok);
+    CHECK(apmod::save_preset(dst, "Off").ok);
+    CHECK(!apmod::restore_presets(dst, backup).ok);
+    auto merge = apmod::restore_presets(dst, backup, {true, true});
+    CHECK(merge.ok && merge.value.added.empty() && merge.value.replaced == std::vector<std::string>({"Off"}));
+    CHECK(merge.value.kept == std::vector<std::string>({"Local only"}));
+    CHECK(merge.value.unchanged == std::vector<std::string>({name}));
+    fs::create_directory(dst / "Extra");
+    CHECK(apmod::save_preset(dst, "Off").ok);
+    auto stale = apmod::restore_presets(dst, backup, {true, false, &merge.value});
+    CHECK(!stale.ok && stale.error.find("preview") != std::string::npos);
+    CHECK(apmod::apply_preset(dst, "Off", {true}).value.empty());
+    merge = apmod::restore_presets(dst, backup, {true, true});
+    CHECK(merge.ok && apmod::restore_presets(dst, backup, {true, false, &merge.value}).ok);
+    CHECK(apmod::list_presets(dst).value.size() == 3);
+    CHECK(apmod::apply_preset(dst, "Off", {true}).value.size() == 1);
+    CHECK(apmod::restore_presets(dst, backup).ok);
+    CHECK(apmod::undo_preset(dst).ok && fs::is_directory(dst / "DISABLED_A"));
+    CHECK(apmod::undo_preset(src).ok && fs::is_directory(src / "DISABLED_A"));
+
+    write_text(file, "broken");
+    auto repair = apmod::restore_presets(src, backup, {true, true});
+    auto damaged = file;
+    damaged += ".damaged";
+    CHECK(repair.ok && repair.value.damaged_copy == damaged && !fs::exists(damaged));
+    write_text(file, "edited");
+    auto changed = apmod::restore_presets(src, backup, {true, false, &repair.value});
+    CHECK(!changed.ok && changed.error.find("preview") != std::string::npos && !fs::exists(damaged));
+    repair = apmod::restore_presets(src, backup, {true, true});
+    CHECK(repair.ok && apmod::restore_presets(src, backup, {true, false, &repair.value}).ok);
+    write_text(file, "broken again");
+    CHECK(!apmod::restore_presets(src, backup, {true}).ok && !apmod::list_presets(src).ok);
+    std::string original;
+    std::ifstream(damaged) >> original;
+    CHECK(original == "edited");
+
+    fs::resize_file(backup, fs::file_size(backup) - 1);
+    CHECK(!apmod::restore_presets(dst, backup, {true}).ok);
+    CHECK(apmod::list_presets(dst).value.size() == 3);
 }
 
 static void test_index_diagnostics_and_categorization() {
@@ -496,10 +797,18 @@ static void test_incremental_cache() {
     TempDir mods_tmp;
     TempDir cache_tmp;
 
-    fs::path def_cache = apmod::default_cache_path(mods_tmp.path);
-    CHECK(!def_cache.empty());
-    // Default cache must live outside mods_dir
-    CHECK(def_cache.string().find(mods_tmp.path.string()) == std::string::npos);
+    const auto data = cache_tmp.path / fs::u8path(u8"本地 缓存");
+#ifdef _WIN32
+    CHECK(_wputenv_s(L"LOCALAPPDATA", data.c_str()) == 0);
+    const auto expected = data / "apmod" / "cache";
+#else
+    CHECK(setenv("XDG_CACHE_HOME", data.c_str(), 1) == 0);
+    const auto expected = data / "apmod";
+#endif
+    const auto def_cache = apmod::default_cache_path(mods_tmp.path);
+    CHECK(def_cache.parent_path() == expected);
+    CHECK(apmod::default_cache_path(mods_tmp.path / ".") == def_cache);
+    CHECK(!fs::exists(data));
 
     write_text(mods_tmp.path / "ModA" / "a.ini",
                "[Constants]\nglobal persist $coat = 1\n"
@@ -512,7 +821,7 @@ static void test_incremental_cache() {
                "[TextureOverrideHair]\nhash = bbbb2222\n");
 
     apmod::IndexOptions opts;
-    opts.cache_path = cache_tmp.path / "sub" / "index.cache";
+    opts.cache_path = def_cache;
 
     // Cold run: 0 hits, 2 misses, cache saved
     auto cold = apmod::index_mods_dir(mods_tmp.path, opts);
@@ -556,8 +865,7 @@ static void test_incremental_cache() {
           inc_b->inis[0].overrides[0].hash == "cccc3333" &&
           inc_b->inis[0].keybinds.size() == 1);
 
-    // Corrupt cache file -> safely rebuilds without failing
-    write_text(opts.cache_path, "CORRUPTED_HEADER\ngarbage\t1\n");
+    fs::resize_file(opts.cache_path, fs::file_size(opts.cache_path) - 4);
     auto recovered = apmod::index_mods_dir(mods_tmp.path, opts);
     CHECK(recovered.ok);
     CHECK(!recovered.value.stats.cache_loaded);
@@ -572,6 +880,42 @@ static void test_incremental_cache() {
     CHECK(!forced.value.stats.cache_loaded);
     CHECK(forced.value.stats.cache_hits == 0);
     CHECK(forced.value.stats.cache_misses == 2);
+    CHECK(forced.value.stats.cache_saved);
+
+    opts.use_cache = true;
+    TempDir other;
+    const auto ini = other.path / "ModB/b.ini";
+    write_text(ini, "[KeyHair]\nkey = J\n[TextureOverrideHair]\nhash = dddd4444\nmatch_first_index = 120\n");
+    const auto original = mods_tmp.path / "ModB/b.ini";
+    CHECK(fs::file_size(original) == fs::file_size(ini));
+    fs::last_write_time(ini, fs::last_write_time(original));
+    auto separate = apmod::index_mods_dir(other.path, opts);
+    CHECK(separate.ok && separate.value.stats.cache_hits == 0 && separate.value.stats.cache_saved);
+    CHECK(separate.value.mods.size() == 1 && separate.value.mods[0].inis.size() == 1 &&
+          separate.value.mods[0].inis[0].overrides.size() == 1 &&
+          separate.value.mods[0].inis[0].overrides[0].hash == "dddd4444");
+
+    auto skipped = [&](const fs::path& file) {
+        opts.cache_path = file;
+        auto result = apmod::index_mods_dir(mods_tmp.path, opts);
+        CHECK(result.ok && result.value.stats.total_mods == 2 && !result.value.stats.cache_saved);
+    };
+    auto lock = def_cache;
+    lock += ".lock";
+    write_text(lock / "index", "busy");
+    skipped(def_cache);
+    CHECK(fs::file_size(lock / "index") == 4);
+    skipped(mods_tmp.path / "new/index.cache");
+    CHECK(!fs::exists(mods_tmp.path / "new"));
+    const auto folder = cache_tmp.path / "keep";
+    fs::create_directory(folder);
+    skipped(folder);
+    CHECK(fs::is_directory(folder));
+    const auto unrelated = cache_tmp.path / "notes.txt";
+    write_text(unrelated, "not a cache\n");
+    skipped(unrelated);
+    CHECK(fs::file_size(unrelated) == 12);
+    CHECK(!fs::exists(cache_tmp.path / "notes.txt.lock"));
 }
 
 int main() {
@@ -581,9 +925,13 @@ int main() {
     test_hash_catalog();
     test_conflict_rules();
     test_mod_store_and_dir_check();
+    test_mod_packages();
+    test_rejected_packages();
+    test_integrity();
     test_index_diagnostics_and_categorization();
     test_incremental_cache();
     test_presets();
+    test_preset_backup();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " unit test check(s) failed.\n";

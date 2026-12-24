@@ -1,4 +1,5 @@
 #include "apmod/mod_store.hpp"
+#include "apmod/conflict_checker.hpp"
 #include "mod_rename.hpp"
 #include "text_util.hpp"
 
@@ -55,45 +56,43 @@ Result<std::vector<ModInfo>> list_mods(const fs::path& mods_dir) {
     return {true, std::move(mods), ""};
 }
 
-Status set_mod_enabled(const fs::path& mods_dir, const std::string& name, bool enable) {
-    std::error_code ec;
-    if (!fs::is_directory(mods_dir, ec)) {
-        return {false, "mods_dir is not a directory: " + mods_dir.u8string()};
+Result<ModInfo> resolve_mod(const std::vector<ModInfo>& mods, const std::string& name) {
+    if (!is_safe_name(name) || name.front() == '.') return {false, {}, "invalid mod name: " + name};
+    const ModInfo* match = nullptr;
+    bool ambiguous = false;
+    for (const auto& mod : mods) {
+        if (mod.name == name) return {true, mod, {}};
+        if (mod.display_name != name) continue;
+        ambiguous = match != nullptr;
+        match = &mod;
     }
-    if (!is_safe_name(name)) {
-        return {false, "invalid mod name: " + name};
-    }
+    if (ambiguous) return {false, {}, "ambiguous mod name: " + name};
+    if (!match) return {false, {}, "mod not found: " + name};
+    return {true, *match, {}};
+}
 
-    fs::path direct = mods_dir / fs::u8path(name);
-    fs::path prefixed = mods_dir / fs::u8path("DISABLED_" + name);
-
-    if (enable) {
-        if (fs::is_directory(direct, ec)) {
-            if (!is_disabled_name(name)) {
-                return {true, "Already enabled: " + name};
-            }
-            std::string target = strip_disabled_prefix(name);
-            if (!is_safe_name(target)) {
-                return {false, "cannot derive target name from: " + name};
-            }
-            return detail::safe_rename(direct, mods_dir / fs::u8path(target), "Enabled: " + target);
+Status set_mod_enabled(const fs::path& mods_dir, const std::string& name, bool enable, SwitchOptions options) {
+    auto mods = list_mods(mods_dir);
+    if (!mods.ok) return {false, mods.error};
+    auto selected = resolve_mod(mods.value, name);
+    if (!selected.ok) return {false, selected.error};
+    const auto& mod = selected.value;
+    if (enable && options.check) {
+        for (auto& candidate : mods.value) {
+            if (candidate.name == mod.name) candidate.enabled = true;
         }
-        if (fs::is_directory(prefixed, ec)) {
-            return detail::safe_rename(prefixed, direct, "Enabled: " + name);
-        }
-        return {false, "mod not found: " + name};
+        auto status = validate_selection(mods.value);
+        if (!status.ok) return status;
     }
-
-    if (fs::is_directory(direct, ec)) {
-        if (is_disabled_name(name)) {
-            return {true, "Already disabled: " + name};
-        }
-        return detail::safe_rename(direct, prefixed, "Disabled: DISABLED_" + name);
+    if (mod.enabled == enable) {
+        return {true, (enable ? "Already enabled: " : "Already disabled: ") + mod.name};
     }
-    if (fs::is_directory(prefixed, ec)) {
-        return {true, "Already disabled: DISABLED_" + name};
+    const auto target = enable ? mod.display_name : "DISABLED_" + mod.name;
+    if (!is_safe_name(target) || target.front() == '.' || (enable && is_disabled_name(target))) {
+        return {false, "cannot derive target name from: " + mod.name};
     }
-    return {false, "mod not found: " + name};
+    return detail::safe_rename(mod.path, mods_dir / fs::u8path(target),
+                               (enable ? "Enabled: " : "Disabled: ") + target, options.dry_run);
 }
 
 } // namespace apmod

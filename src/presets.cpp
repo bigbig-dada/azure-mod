@@ -2,11 +2,14 @@
 #include "apmod/conflict_checker.hpp"
 #include "apmod/mod_store.hpp"
 #include "app_paths.hpp"
+#include "mod_files.hpp"
 #include "mod_rename.hpp"
+#include "snapshot_io.hpp"
 
 #include <algorithm>
 #include <fstream>
 #include <map>
+#include <sstream>
 
 namespace fs = std::filesystem;
 
@@ -15,6 +18,7 @@ namespace {
 
 using Snapshot = std::map<std::string, std::string>;
 constexpr const char* kHeader = "APMOD_PRESETS_V1";
+constexpr const char* kBackupTag = "APMOD_PRESET_BACKUP_V1";
 
 bool valid_name(const std::string& name) {
     return is_safe_name(name) && name.front() != '.' &&
@@ -38,16 +42,16 @@ Result<Snapshot> snapshot_mods(const std::vector<ModInfo>& mods) {
 
 fs::path data_home() {
 #ifdef _WIN32
-    return detail::get_env_string("APPDATA");
+    return detail::env_path("APPDATA");
 #else
-    fs::path base = detail::get_env_string("XDG_DATA_HOME");
+    fs::path base = detail::env_path("XDG_DATA_HOME");
     if (!base.empty()) return base;
-    return fs::path(detail::get_env_string("HOME")) / ".local" / "share";
+    return detail::env_path("HOME") / ".local" / "share";
 #endif
 }
 
 struct PresetFile {
-    fs::path root, file, staging;
+    fs::path root, file, staging, damaged_copy;
     std::map<std::string, Snapshot> presets;
     Snapshot before, after;
 
@@ -88,16 +92,20 @@ struct PresetFile {
         return false;
     }
 
-    Status open(const fs::path& mods_dir, bool writing) {
+    Status open(const fs::path& mods_dir, bool writing, bool recover = false) {
         std::error_code ec;
-        root = fs::canonical(mods_dir, ec);
+        root = detail::existing_path(mods_dir, ec);
         if (ec || !fs::is_directory(root, ec)) return {false, "invalid mods_dir: " + mods_dir.u8string()};
-        auto home = data_home();
-        if (!home.is_absolute()) return {false, "no absolute application data directory"};
-        auto dir = fs::weakly_canonical(home / "apmod", ec);
-        if (ec) return {false, "cannot resolve preset directory: " + ec.message()};
-        auto rel = dir.lexically_relative(root);
-        if (!rel.empty() && *rel.begin() != "..") return {false, "preset directory inside mods_dir"};
+        const auto home = data_home();
+        bool absolute = home.is_absolute();
+#ifdef _WIN32
+        // MinGW does not classify a UNC share as an absolute path.
+        absolute = absolute || home.native().rfind(L"\\\\", 0) == 0;
+#endif
+        if (!absolute) return {false, "no absolute application data directory"};
+        auto directory = detail::external_directory(root, home / "apmod");
+        if (!directory.ok) return {false, directory.error};
+        const auto& dir = directory.value;
         file = dir / (detail::library_id(root) + ".presets");
 
         if (writing) {
@@ -112,22 +120,34 @@ struct PresetFile {
         if (status.type() == fs::file_type::not_found) return {true, ""};
         if (ec || !fs::is_regular_file(status)) return {false, "invalid preset file: " + file.u8string()};
         std::ifstream in(file, std::ios::binary);
-        if (!in || !read(in)) return {false, "cannot read preset file: " + file.u8string()};
-        return {true, ""};
+        if (in && read(in)) return {true, ""};
+        if (!recover || !in.is_open() || in.bad()) return {false, "cannot read preset file: " + file.u8string()};
+        damaged_copy = file;
+        damaged_copy += ".damaged";
+        presets.clear();
+        before.clear();
+        after.clear();
+        return detail::check_available(damaged_copy);
     }
 
-    Status commit(const std::vector<ModChange>& changes) const {
-        auto temp = staging / "state";
-        std::ofstream out(temp, std::ios::binary);
+    void write(std::ostream& out, bool include_undo) const {
         out << kHeader << '\n';
         for (const auto& preset : presets) {
             out << "P\t" << preset.first << '\n';
             for (const auto& mod : preset.second) out << "M\t" << mod.second << '\n';
         }
-        for (const auto& mod : before) {
-            out << "U\t" << mod.second << '\t' << after.at(mod.first) << '\n';
+        if (include_undo) {
+            for (const auto& mod : before) {
+                out << "U\t" << mod.second << '\t' << after.at(mod.first) << '\n';
+            }
         }
         out << "END\n";
+    }
+
+    Status commit(const std::vector<ModChange>& changes) const {
+        auto temp = staging / "state";
+        std::ofstream out(temp, std::ios::binary);
+        write(out, true);
         out.close();
         if (!out) return {false, "cannot write preset file: " + temp.u8string()};
 
@@ -154,9 +174,9 @@ struct PresetFile {
 };
 
 Result<std::vector<ModChange>> switch_preset(const fs::path& mods_dir, const std::string* name,
-                                              bool dry_run) {
+                                           PresetSwitchOptions options) {
     PresetFile state;
-    auto status = state.open(mods_dir, !dry_run);
+    auto status = state.open(mods_dir, !options.dry_run);
     if (!status.ok) return {false, {}, status.message};
     const Snapshot* target = &state.before;
     if (name) {
@@ -190,19 +210,22 @@ Result<std::vector<ModChange>> switch_preset(const fs::path& mods_dir, const std
         mod.enabled = enable;
         mod.name = it->second;
     }
-    if (name) {
-        // Read the existing paths, but check the enabled set as it will be after the switch.
-        auto report = check_mods(mods.value);
-        if (!report.ok) return {false, {}, report.error};
-        if (!report.value.conflicts.empty()) {
-            const auto& c = report.value.conflicts.front();
-            return {false, {}, "hash conflict " + c.hash + ": " + c.a.mod_name + " vs " + c.b.mod_name};
-        }
-    }
     std::stable_partition(changes.begin(), changes.end(), [](const ModChange& c) {
         return is_disabled_name(c.to);
     });
-    if (!dry_run && !changes.empty()) {
+    if (options.expected && !std::equal(changes.begin(), changes.end(),
+                                       options.expected->begin(), options.expected->end(),
+                                       [](const ModChange& a, const ModChange& b) {
+                                           return a.from == b.from && a.to == b.to;
+                                       })) {
+        return {false, {}, "preset changes differ from preview"};
+    }
+    if (name || options.check_undo) {
+        // Read the existing paths, but check the enabled set as it will be after the switch.
+        status = validate_selection(mods.value);
+        if (!status.ok) return {false, {}, status.message};
+    }
+    if (!options.dry_run && !changes.empty()) {
         state.before.clear();
         state.after.clear();
         if (name) {
@@ -219,20 +242,22 @@ Result<std::vector<ModChange>> switch_preset(const fs::path& mods_dir, const std
 
 } // namespace
 
-Result<std::vector<std::string>> list_presets(const fs::path& mods_dir) {
+Result<std::vector<std::string>> list_presets(const fs::path& mods_dir, bool* can_undo) {
     PresetFile state;
     auto status = state.open(mods_dir, false);
+    if (can_undo) *can_undo = status.ok && !state.before.empty();
     if (!status.ok) return {false, {}, status.message};
     std::vector<std::string> names;
     for (const auto& preset : state.presets) names.push_back(preset.first);
     return {true, std::move(names), ""};
 }
 
-Status save_preset(const fs::path& mods_dir, const std::string& name) {
+Status save_preset(const fs::path& mods_dir, const std::string& name, bool replace) {
     if (!valid_name(name)) return {false, "invalid preset name: " + name};
     PresetFile state;
     auto status = state.open(mods_dir, true);
     if (!status.ok) return status;
+    if (!replace && state.presets.count(name)) return {false, "preset already exists: " + name};
     auto mods = list_mods(state.root);
     if (!mods.ok) return {false, mods.error};
     auto snapshot = snapshot_mods(mods.value);
@@ -241,13 +266,82 @@ Status save_preset(const fs::path& mods_dir, const std::string& name) {
     return state.commit({});
 }
 
-Result<std::vector<ModChange>> apply_preset(const fs::path& mods_dir, const std::string& name,
-                                            bool dry_run) {
-    return switch_preset(mods_dir, &name, dry_run);
+Status backup_presets(const fs::path& mods_dir, const fs::path& file) {
+    PresetFile state;
+    auto status = state.open(mods_dir, false);
+    if (!status.ok) return status;
+    if (state.presets.empty()) return {false, "no presets to back up"};
+    std::ostringstream out;
+    state.write(out, false);
+    status = detail::write_snapshot(state.root, file, kBackupTag, out.str());
+    if (!status.ok) return status;
+    return {true, "Backed up: " + std::to_string(state.presets.size()) + " preset(s)."};
 }
 
-Result<std::vector<ModChange>> undo_preset(const fs::path& mods_dir, bool dry_run) {
-    return switch_preset(mods_dir, nullptr, dry_run);
+Result<PresetRestorePlan> restore_presets(const fs::path& mods_dir, const fs::path& file,
+                                          PresetRestoreOptions options) {
+    PresetRestorePlan plan;
+    PresetFile backup;
+    {
+        auto snapshot = detail::read_snapshot(file, kBackupTag, &plan.backup_digest);
+        if (!snapshot.ok) return {false, {}, snapshot.error};
+        std::istringstream in(snapshot.value);
+        if (!backup.read(in) || backup.presets.empty() || !backup.before.empty())
+            return {false, {}, "invalid preset backup"};
+    }
+    PresetFile state;
+    auto status = state.open(mods_dir, !options.dry_run, options.replace);
+    if (!status.ok) return {false, {}, status.message};
+    plan.library = state.root;
+    plan.damaged_copy = state.damaged_copy;
+    if (plan.damaged_copy.empty()) {
+        std::ostringstream out;
+        state.write(out, true);
+        std::istringstream local(out.str());
+        plan.local_digest = detail::sha256(local);
+    } else {
+        std::ifstream damaged(state.file, std::ios::binary);
+        plan.local_digest = detail::sha256(damaged);
+    }
+    if (plan.local_digest.empty()) return {false, {}, "cannot checksum local presets"};
+    const auto* expected = options.expected;
+    if (expected && (expected->library != plan.library || expected->damaged_copy != plan.damaged_copy ||
+                     expected->backup_digest != plan.backup_digest || expected->local_digest != plan.local_digest))
+        return {false, {}, "presets or backup differ from preview"};
+
+    for (const auto& preset : state.presets) {
+        if (!backup.presets.count(preset.first)) plan.kept.push_back(preset.first);
+    }
+    for (auto& preset : backup.presets) {
+        auto current = state.presets.find(preset.first);
+        if (current == state.presets.end()) {
+            plan.added.push_back(preset.first);
+        } else if (current->second == preset.second) {
+            plan.unchanged.push_back(preset.first);
+            continue;
+        } else {
+            if (!options.replace) return {false, {}, "preset differs: " + preset.first + "; review with --replace --dry-run"};
+            plan.replaced.push_back(preset.first);
+        }
+        state.presets[preset.first] = std::move(preset.second);
+    }
+    if (!options.dry_run && (!plan.added.empty() || !plan.replaced.empty())) {
+        std::error_code ec;
+        if (!plan.damaged_copy.empty() && !fs::copy_file(state.file, plan.damaged_copy, ec))
+            return {false, {}, "cannot preserve damaged preset file: " + ec.message()};
+        status = state.commit({});
+        if (!status.ok) return {false, {}, status.message};
+    }
+    return {true, std::move(plan), {}};
+}
+
+Result<std::vector<ModChange>> apply_preset(const fs::path& mods_dir, const std::string& name,
+                                            PresetSwitchOptions options) {
+    return switch_preset(mods_dir, &name, options);
+}
+
+Result<std::vector<ModChange>> undo_preset(const fs::path& mods_dir, PresetSwitchOptions options) {
+    return switch_preset(mods_dir, nullptr, options);
 }
 
 } // namespace apmod

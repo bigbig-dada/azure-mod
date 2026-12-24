@@ -69,6 +69,7 @@ enum class DiagnosticCode {
     EmptyMod,
     NoOverrides,
     MissingResource,
+    EmptyResource,
     UnsafeResourcePath,
     InvalidHash,
     DuplicateResource,

@@ -1,10 +1,10 @@
 #include "apmod/mod_index.hpp"
 #include "apmod/conflict_checker.hpp"
 #include "apmod/draw_matcher.hpp"
-#include "apmod/ini_parser.hpp"
 #include "apmod/mod_store.hpp"
 #include "app_paths.hpp"
 #include "mod_files.hpp"
+#include "mod_rename.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -19,7 +19,7 @@ namespace apmod {
 
 namespace {
 
-constexpr const char* kCacheHeader = "APMOD_INDEX_V2";
+constexpr const char* kCacheHeader = "APMOD_INDEX_V3";
 
 struct CachedIniEntry {
     std::uintmax_t file_size = 0;
@@ -115,21 +115,28 @@ bool parse_i64(const std::string& s, std::int64_t& out) {
     }
 }
 
-bool load_cache_file(const fs::path& cache_path, CacheMap& out_cache) {
-    out_cache.clear();
-    std::ifstream in(cache_path, std::ios::binary);
-    if (!in) return false;
-
-    std::string line;
-    if (!std::getline(in, line)) return false;
+std::string cache_header(const fs::path& file, std::ifstream& in) {
+    std::error_code ec;
+    if (detail::is_link(file, ec) || ec || !fs::is_regular_file(file, ec)) return {};
+    in.open(file, std::ios::binary);
+    char header[32];
+    if (!in.getline(header, sizeof(header)) || in.eof()) return {};
+    std::string line(header, static_cast<std::size_t>(in.gcount() - 1));
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    if (line != kCacheHeader) return false;
+    return line;
+}
+
+bool load_cache_file(const fs::path& cache_path, const std::string& library, CacheMap& out_cache) {
+    std::ifstream in;
+    std::string line;
+    if (cache_header(cache_path, in) != kCacheHeader || !std::getline(in, line) || line != library) return false;
 
     CachedIniEntry* current = nullptr;
     std::string current_mod;
 
     while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line == "END") return in.peek() == EOF && !in.bad();
         if (line.empty()) continue;
 
         auto parts = split_tabs(line);
@@ -196,7 +203,7 @@ bool load_cache_file(const fs::path& cache_path, CacheMap& out_cache) {
         }
     }
 
-    return true;
+    return false;
 }
 
 struct FreshCacheItem {
@@ -204,21 +211,30 @@ struct FreshCacheItem {
     CachedIniEntry entry;
 };
 
-bool save_cache_file(const fs::path& cache_path, const std::vector<FreshCacheItem>& items) {
+bool publish_cache(const fs::path& temp, const fs::path& file) {
     std::error_code ec;
-    if (cache_path.has_parent_path()) {
-        fs::create_directories(cache_path.parent_path(), ec);
-        if (ec) return false;
-    }
+    if (fs::symlink_status(file, ec).type() == fs::file_type::not_found)
+        return detail::rename_new(temp, file).ok;
+    std::ifstream in;
+    const auto header = cache_header(file, in);
+    if (header != kCacheHeader && header != "APMOD_INDEX_V2" && header != "APMOD_INDEX_V1") return false;
+    in.close();
+    fs::rename(temp, file, ec);
+    return !ec;
+}
 
-    fs::path tmp_path = cache_path;
-    tmp_path += ".tmp";
-
-    {
-        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
-        if (!out) return false;
-
-        out << kCacheHeader << '\n';
+bool save_cache_file(const fs::path& cache_path, const std::string& library,
+                     const std::vector<FreshCacheItem>& items) {
+    std::error_code ec;
+    fs::create_directories(cache_path.parent_path(), ec);
+    if (ec) return false;
+    auto stage = cache_path;
+    stage += ".lock";
+    if (!fs::create_directory(stage, ec)) return false;
+    const auto temp = stage / "index";
+    std::ofstream out(temp, std::ios::binary);
+    if (out) {
+        out << kCacheHeader << '\n' << library << '\n';
         for (const auto& item : items) {
             const auto& e = item.entry;
             out << "F\t" << escape_field(item.mod_name)
@@ -250,53 +266,35 @@ bool save_cache_file(const fs::path& cache_path, const std::vector<FreshCacheIte
                 out << "D\t" << escape_field(d) << '\n';
             }
         }
-        out.flush();
-        if (!out.good()) {
-            out.close();
-            fs::remove(tmp_path, ec);
-            return false;
-        }
+        out << "END\n";
+        out.close();
     }
-
-    fs::rename(tmp_path, cache_path, ec);
-    if (ec) {
-        ec.clear();
-        fs::remove(cache_path, ec);
-        ec.clear();
-        fs::rename(tmp_path, cache_path, ec);
-        if (ec) {
-            fs::remove(tmp_path, ec);
-            return false;
-        }
-    }
-    return true;
+    const bool saved = out && publish_cache(temp, cache_path);
+    if (!saved) fs::remove(temp, ec);
+    fs::remove(stage, ec);
+    return saved;
 }
 
 } // namespace
 
 fs::path default_cache_path(const fs::path& mods_dir) {
-    using detail::get_env_string;
+    using detail::env_path;
     std::error_code ec;
-    std::string filename = "index_" + detail::library_id(mods_dir) + ".cache";
+    const auto root = detail::existing_path(mods_dir, ec);
+    if (ec) return {};
+    const auto filename = "index_" + detail::library_id(root) + ".cache";
 
 #ifdef _WIN32
-    std::string local_app = get_env_string("LOCALAPPDATA");
-    if (local_app.empty()) local_app = get_env_string("APPDATA");
-    if (!local_app.empty()) {
-        return fs::path(local_app) / "apmod" / "cache" / filename;
-    }
-    return fs::temp_directory_path(ec) / "apmod_cache" / filename;
+    auto local_app = env_path("LOCALAPPDATA");
+    if (local_app.empty()) local_app = env_path("APPDATA");
+    if (!local_app.empty()) return local_app / "apmod" / "cache" / filename;
 #else
-    std::string xdg = get_env_string("XDG_CACHE_HOME");
-    if (!xdg.empty()) {
-        return fs::path(xdg) / "apmod" / filename;
-    }
-    std::string home = get_env_string("HOME");
-    if (!home.empty()) {
-        return fs::path(home) / ".cache" / "apmod" / filename;
-    }
-    return fs::temp_directory_path(ec) / "apmod_cache" / filename;
+    auto xdg = env_path("XDG_CACHE_HOME");
+    if (!xdg.empty()) return xdg / "apmod" / filename;
+    auto home = env_path("HOME");
+    if (!home.empty()) return home / ".cache" / "apmod" / filename;
 #endif
+    return fs::temp_directory_path(ec) / "apmod_cache" / filename;
 }
 
 // shortcut: single-threaded directory scan + mtime/size incremental cache;
@@ -307,10 +305,24 @@ Result<LibraryIndex> index_mods_dir(const fs::path& mods_dir, const IndexOptions
         return {false, {}, mods_res.error};
     }
 
+    fs::path cache_path;
+    std::string library;
+    const auto& requested = options.cache_path;
+    if (requested.has_filename() && is_safe_name(requested.filename().u8string())) {
+        std::error_code ec;
+        const auto root = detail::existing_path(mods_dir, ec);
+        if (!ec) {
+            auto dir = detail::external_directory(root, requested.parent_path());
+            if (dir.ok) {
+                cache_path = dir.value / requested.filename();
+                library = detail::library_id(root);
+            }
+        }
+    }
     CacheMap prev_cache;
     bool cache_loaded = false;
-    if (options.use_cache && !options.cache_path.empty()) {
-        cache_loaded = load_cache_file(options.cache_path, prev_cache);
+    if (options.use_cache && !cache_path.empty()) {
+        cache_loaded = load_cache_file(cache_path, library, prev_cache);
         if (!cache_loaded) prev_cache.clear();
     }
 
@@ -365,10 +377,12 @@ Result<LibraryIndex> index_mods_dir(const fs::path& mods_dir, const IndexOptions
                 index.stats.cache_hits++;
             } else {
                 index.stats.cache_misses++;
-                doc = parse_ini_file_document(abs_path, mod.name, root);
+                auto parsed = detail::read_ini(root, rel, mod.name);
+                if (!parsed.ok) return {false, {}, parsed.error};
+                doc = std::move(parsed.value);
             }
 
-            if (!options.cache_path.empty() && !stat_ec) {
+            if (!cache_path.empty() && !stat_ec) {
                 fresh_cache.push_back({mod.name, CachedIniEntry{fsize, mtime_ticks, doc}});
             }
             im.inis.push_back(std::move(doc));
@@ -475,6 +489,8 @@ Result<LibraryIndex> index_mods_dir(const fs::path& mods_dir, const IndexOptions
                     if (res.filename.empty()) message = "empty filename in [" + res.section + "]";
                     else if (*issue == DiagnosticCode::UnsafeResourcePath)
                         message = "unsafe resource path: " + res.filename + " ([" + res.section + "])";
+                    else if (*issue == DiagnosticCode::EmptyResource)
+                        message = "empty resource file '" + res.filename + "' ([" + res.section + "])";
                     else message = "missing resource file '" + res.filename + "' ([" + res.section + "])";
                     im.diagnostics.push_back({DiagnosticSeverity::Error, *issue, mod.name, doc.rel_ini,
                                               res.filename.empty() ? res.section : res.filename, std::move(message)});
@@ -533,8 +549,8 @@ Result<LibraryIndex> index_mods_dir(const fs::path& mods_dir, const IndexOptions
         }
     }
 
-    if (!options.cache_path.empty()) {
-        index.stats.cache_saved = save_cache_file(options.cache_path, fresh_cache);
+    if (!cache_path.empty()) {
+        index.stats.cache_saved = save_cache_file(cache_path, library, fresh_cache);
     }
 
     return {true, std::move(index), ""};
@@ -554,6 +570,7 @@ const char* to_string(DiagnosticCode code) {
         case DiagnosticCode::EmptyMod: return "empty_mod";
         case DiagnosticCode::NoOverrides: return "no_overrides";
         case DiagnosticCode::MissingResource: return "missing_resource";
+        case DiagnosticCode::EmptyResource: return "empty_resource";
         case DiagnosticCode::UnsafeResourcePath: return "unsafe_resource_path";
         case DiagnosticCode::InvalidHash: return "invalid_hash";
         case DiagnosticCode::DuplicateResource: return "duplicate_resource";

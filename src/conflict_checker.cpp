@@ -1,5 +1,4 @@
 #include "apmod/conflict_checker.hpp"
-#include "apmod/ini_parser.hpp"
 #include "apmod/draw_matcher.hpp"
 #include "apmod/mod_store.hpp"
 #include "mod_files.hpp"
@@ -62,7 +61,7 @@ Result<CheckReport> check_mods_dir(const fs::path& mods_dir) {
     return check_mods(mods_res.value);
 }
 
-Result<CheckReport> check_mods(const std::vector<ModInfo>& mods) {
+static Result<CheckReport> scan_enabled(const std::vector<ModInfo>& mods, bool check_resources) {
     CheckReport report;
     std::vector<OverrideEntry> all_entries;
 
@@ -76,13 +75,33 @@ Result<CheckReport> check_mods(const std::vector<ModInfo>& mods) {
         if (!files.ok) return {false, {}, files.error};
         for (const auto& rel : files.value) {
             report.ini_files++;
-            auto parsed = parse_ini_file(dir.value / rel, mod.name, dir.value);
-            all_entries.insert(all_entries.end(), parsed.begin(), parsed.end());
+            auto parsed = detail::read_ini(dir.value, rel, mod.name);
+            if (!parsed.ok) return {false, {}, parsed.error};
+            if (check_resources) {
+                auto status = detail::validate_resources(dir.value, parsed.value);
+                if (!status.ok) return {false, {}, mod.name + ": " + status.message};
+            }
+            const auto& entries = parsed.value.overrides;
+            all_entries.insert(all_entries.end(), entries.begin(), entries.end());
         }
     }
 
     report.conflicts = find_conflicts(all_entries);
     return {true, std::move(report), {}};
+}
+
+Result<CheckReport> check_mods(const std::vector<ModInfo>& mods) {
+    return scan_enabled(mods, false);
+}
+
+Status validate_selection(const std::vector<ModInfo>& mods) {
+    auto report = scan_enabled(mods, true);
+    if (!report.ok) return {false, report.error};
+    if (!report.value.conflicts.empty()) {
+        const auto& c = report.value.conflicts.front();
+        return {false, "hash conflict " + c.hash + ": " + c.a.mod_name + " vs " + c.b.mod_name};
+    }
+    return {true, {}};
 }
 
 } // namespace apmod

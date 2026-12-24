@@ -2,27 +2,28 @@
 #include "text_util.hpp"
 
 #include <fstream>
-#include <limits>
 #include <regex>
+#include <sstream>
 
 namespace apmod {
+namespace {
 
-Result<Direct3DVersion> detect_direct3d(const std::filesystem::path& player_log) {
-    std::ifstream in(player_log, std::ios::binary);
-    if (!in) return {false, {}, "cannot open Unity player log: " + player_log.u8string()};
-
+Result<Direct3DVersion> parse_log(std::istream& in, const std::atomic_bool* stop) {
     Direct3DVersion version;
     bool expect_version = false;
     std::size_t line_no = 0;
     char buffer[512];
     while (in.getline(buffer, sizeof buffer) || in.gcount() > 0) {
+        if (stop && *stop) return {false, {}, "log check cancelled"};
         if (in.bad()) break;
         // getline counts the newline when present, but does not copy it into the buffer.
         const auto length = in.gcount() - (in.good() ? 1 : 0);
         const bool truncated = in.fail();
-        if (truncated) {
+        while (in.fail() && !in.bad() && !in.eof()) {
+            if (stop && *stop) return {false, {}, "log check cancelled"};
+            char skip[4096];
             in.clear();
-            in.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+            in.getline(skip, sizeof skip);
         }
         std::string line(buffer, static_cast<std::size_t>(length));
         if (++line_no == 1) detail::strip_utf8_bom(line);
@@ -45,11 +46,33 @@ Result<Direct3DVersion> detect_direct3d(const std::filesystem::path& player_log)
             }
         }
     }
-    if (in.bad() || !in.eof()) return {false, {}, "cannot read Unity player log: " + player_log.u8string()};
+    if (in.bad() || !in.eof()) return {false, {}, "cannot read Unity player log"};
     if (!version.major) {
         return {false, {}, "cannot confirm Direct3D version; check the latest Unity player log after graphics initialization"};
     }
     return {true, version, {}};
+}
+
+} // namespace
+
+Result<Direct3DVersion> detect_direct3d(const std::filesystem::path& player_log, LogMode mode,
+                                       const std::atomic_bool* stop) {
+    if (stop && *stop) return {false, {}, "log check cancelled"};
+    std::ifstream in(player_log, std::ios::binary);
+    if (!in) return {false, {}, "cannot open Unity player log: " + player_log.u8string()};
+    if (mode == LogMode::Offline) return parse_log(in, stop);
+
+    // A writer may pause after a valid-looking prefix, or append faster than we can parse.
+    in.seekg(0, std::ios::end);
+    const std::streamoff size = in.tellg();
+    if (size < 0) return {false, {}, "cannot read Unity session log"};
+    if (size > 8 * 1024 * 1024) return {false, {}, "session log exceeds 8 MiB; use check-dx12 offline"};
+    in.seekg(0);
+    std::string snapshot(static_cast<std::size_t>(size), '\0');
+    if (snapshot.empty() || !in.read(snapshot.data(), size) || snapshot.back() != '\n')
+        return {false, {}, "incomplete Unity session log"};
+    std::istringstream lines(snapshot);
+    return parse_log(lines, stop);
 }
 
 } // namespace apmod

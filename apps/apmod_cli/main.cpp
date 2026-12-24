@@ -1,5 +1,6 @@
 #include "apmod/conflict_checker.hpp"
 #include "apmod/hash_catalog.hpp"
+#include "apmod/integrity.hpp"
 #include "apmod/mod_index.hpp"
 #include "apmod/mod_store.hpp"
 #include "apmod/player_log.hpp"
@@ -7,7 +8,10 @@
 #include "bench.hpp"
 #ifdef _WIN32
 #include "preview.hpp"
+#include "apmod/unity_launch.hpp"
 #endif
+
+#include <charconv>
 
 #include <iostream>
 #include <string>
@@ -21,35 +25,32 @@ void print_usage(const char* prog) {
               << "  " << prog << " <mods_dir> list\n"
               << "  " << prog << " <mods_dir> check\n"
               << "  " << prog << " <player_log> check-dx12\n"
+              << "  " << prog << " <unity_player.exe> launch-dx12 [--timeout <1-600 seconds>]  (Windows)\n"
               << "  " << prog << " <mods_dir> bench <mod_a> <mod_b> [--iterations <n>] [--budget-mib <n>] [--draw <hash> <first_index> <index_count>]... [--dx12 [--warp]]\n"
               << "  " << prog << " <mods_dir> preview <mod_a> <mod_b> [--warp] [--bench-skin | [--pose <-1..1>] [--capture <new_dir> [--draw <hash> <first_index> <index_count> (twice)]]]  (Windows DX12)\n"
-              << "  " << prog << " <mods_dir> enable <mod_name>\n"
-              << "  " << prog << " <mods_dir> disable <mod_name>\n"
+              << "  " << prog << " <mods_dir> install <source_dir> [--dry-run]\n"
+              << "  " << prog << " <mods_dir> uninstall <mod_name> [--dry-run]\n"
+              << "  " << prog << " <mods_dir> trash\n"
+              << "  " << prog << " <mods_dir> restore <mod_name> [--dry-run]\n"
+              << "  " << prog << " <mods_dir> enable <mod_name> [--check] [--dry-run]\n"
+              << "  " << prog << " <mods_dir> disable <mod_name> [--dry-run]\n"
               << "  " << prog << " <mods_dir> preset list\n"
               << "  " << prog << " <mods_dir> preset save <name>\n"
               << "  " << prog << " <mods_dir> preset apply <name> [--dry-run]\n"
               << "  " << prog << " <mods_dir> preset undo [--dry-run]\n"
+              << "  " << prog << " <mods_dir> preset backup <new_file>\n"
+              << "  " << prog << " <mods_dir> preset restore <file> [--replace] [--dry-run]\n"
+              << "  " << prog << " <mods_dir> integrity save <new_file>\n"
+              << "  " << prog << " <mods_dir> integrity check <file>\n"
               << "  " << prog << " <mods_dir> scan [--catalog <file>] [--cache <file> | --no-cache]\n"
               << "  " << prog << " <mods_dir> doctor [--catalog <file>] [--cache <file> | --no-cache]\n"
               << "  " << prog << " <mods_dir> inspect <mod_name> [--catalog <file>] [--cache <file> | --no-cache]\n";
 }
 
-struct CliIndexArgs {
+int read_index(int start_idx, int argc, char* argv[], const fs::path& mods_dir, apmod::LibraryIndex& index) {
     apmod::HashCatalog catalog;
-    bool has_catalog = false;
     apmod::IndexOptions options;
-};
-
-// Returns 0 on success, 1 on runtime error (printed to stderr), 2 on usage error.
-int parse_index_flags(int start_idx,
-                      int argc,
-                      char* argv[],
-                      const fs::path& mods_dir,
-                      CliIndexArgs& out) {
-    out.options.cache_path = apmod::default_cache_path(mods_dir);
-    out.options.use_cache = true;
-    bool saw_cache = false;
-    bool saw_no_cache = false;
+    bool cache_option = false;
 
     for (int i = start_idx; i < argc; i++) {
         std::string flag = argv[i];
@@ -61,23 +62,27 @@ int parse_index_flags(int start_idx,
                 return 1;
             }
             for (auto& kv : cat_res.value.entries) {
-                out.catalog.entries[kv.first] = std::move(kv.second);
+                catalog.entries[kv.first] = std::move(kv.second);
             }
-            out.has_catalog = true;
-            out.options.catalog = &out.catalog;
-        } else if (flag == "--cache") {
-            if (i + 1 >= argc || saw_no_cache) return 2;
-            out.options.cache_path = fs::u8path(argv[++i]);
-            saw_cache = true;
-        } else if (flag == "--no-cache") {
-            if (saw_cache) return 2;
-            out.options.cache_path.clear();
-            out.options.use_cache = false;
-            saw_no_cache = true;
+            options.catalog = &catalog;
+        } else if (!cache_option && (flag == "--cache" || flag == "--no-cache")) {
+            cache_option = true;
+            if (flag == "--no-cache") continue;
+            if (i + 1 >= argc || !argv[i + 1][0] || std::string(argv[i + 1]).find("--") == 0) return 2;
+            options.cache_path = fs::u8path(argv[++i]);
         } else {
             return 2;
         }
     }
+    if (!cache_option) options.cache_path = apmod::default_cache_path(mods_dir);
+    auto res = apmod::index_mods_dir(mods_dir, options);
+    if (!res.ok) {
+        std::cerr << "Error: " << res.error << "\n";
+        return 1;
+    }
+    if (!options.cache_path.empty() && !res.value.stats.cache_saved)
+        std::cerr << "Warning: cache not updated: " << options.cache_path.u8string() << "\n";
+    index = std::move(res.value);
     return 0;
 }
 
@@ -110,8 +115,37 @@ int main(int argc, char* argv[]) {
     }
 
     const std::string cmd = argv[2];
-    if (cmd == "check-dx12" && argc == 3) {
-        auto res = apmod::detect_direct3d(fs::u8path(argv[1]));
+    if ((cmd == "check-dx12" && argc == 3) || cmd == "launch-dx12") {
+        apmod::Result<apmod::Direct3DVersion> res;
+        if (cmd == "check-dx12") {
+            res = apmod::detect_direct3d(fs::u8path(argv[1]));
+        } else {
+            unsigned seconds = 60;
+            if (argc == 5 && std::string(argv[3]) == "--timeout") {
+                const std::string text = argv[4];
+                const auto end = text.data() + text.size();
+                const auto parsed = std::from_chars(text.data(), end, seconds);
+                if (parsed.ec != std::errc{} || parsed.ptr != end || seconds < 1 || seconds > 600) {
+                    print_usage(argv[0]);
+                    return 2;
+                }
+            } else if (argc != 3) {
+                print_usage(argv[0]);
+                return 2;
+            }
+#ifdef _WIN32
+            auto launched = apmod::launch_dx12(fs::u8path(argv[1]));
+            if (!launched.ok) {
+                std::cerr << "Error: " << launched.error << "\n";
+                return 1;
+            }
+            std::cout << "Launched: pid=" << launched.value.pid << " log=" << launched.value.log.u8string() << std::endl;
+            res = apmod::wait_for_direct3d(launched.value, std::chrono::seconds(seconds));
+#else
+            std::cerr << "Error: launch-dx12 requires Windows.\n";
+            return 1;
+#endif
+        }
         if (!res.ok) {
             std::cerr << "Error: " << res.error << "\n";
             return 1;
@@ -190,14 +224,71 @@ int main(int argc, char* argv[]) {
         return res.value.conflicts.empty() ? 0 : 1;
     }
 
-    if ((cmd == "enable" || cmd == "disable") && argc == 4) {
-        auto status = apmod::set_mod_enabled(mods_dir, argv[3], cmd == "enable");
+    if (cmd == "trash" && argc == 3) {
+        auto removed = apmod::list_removed_mods(mods_dir);
+        if (!removed.ok) {
+            std::cerr << "Error: " << removed.error << "\n";
+            return 1;
+        }
+        for (const auto& name : removed.value) std::cout << name << "\n";
+        std::cout << "Total: " << removed.value.size() << " removed mod(s).\n";
+        return 0;
+    }
+
+    if (cmd == "install" || cmd == "uninstall" || cmd == "restore" || cmd == "enable" || cmd == "disable") {
+        if (argc < 4 || std::string(argv[3]).find("--") == 0) {
+            print_usage(argv[0]);
+            return 2;
+        }
+        bool dry_run = false, check = false;
+        for (int i = 4; i < argc; ++i) {
+            const std::string flag = argv[i];
+            if (flag == "--dry-run" && !dry_run) dry_run = true;
+            else if (flag == "--check" && cmd == "enable" && !check) check = true;
+            else {
+                print_usage(argv[0]);
+                return 2;
+            }
+        }
+        apmod::Status status;
+        if (cmd == "install") status = apmod::install_mod(mods_dir, fs::u8path(argv[3]), dry_run);
+        else if (cmd == "uninstall") status = apmod::uninstall_mod(mods_dir, argv[3], dry_run);
+        else if (cmd == "restore") status = apmod::restore_mod(mods_dir, argv[3], dry_run);
+        else status = apmod::set_mod_enabled(mods_dir, argv[3], cmd == "enable", {dry_run, check});
         if (!status.ok) {
             std::cerr << "Error: " << status.message << "\n";
             return 1;
         }
-        std::cout << status.message << "\n";
+        std::cout << (dry_run ? "Dry run: " : "") << status.message << "\n";
         return 0;
+    }
+
+    if (cmd == "integrity" && argc == 5 && std::string(argv[4]).find("--") != 0) {
+        const std::string action = argv[3];
+        const auto file = fs::u8path(argv[4]);
+        if (action == "save") {
+            auto saved = apmod::save_integrity(mods_dir, file);
+            if (!saved.ok) {
+                std::cerr << "Error: " << saved.error << "\n";
+                return 1;
+            }
+            std::cout << "Saved SHA-256 manifest: " << saved.value << " file(s).\n";
+            return 0;
+        }
+        if (action == "check") {
+            auto result = apmod::check_integrity(mods_dir, file);
+            if (!result.ok) {
+                std::cerr << "Error: " << result.error << "\n";
+                return 1;
+            }
+            const auto& report = result.value;
+            for (const auto& path : report.added) std::cout << "[ADDED] " << path << "\n";
+            for (const auto& path : report.modified) std::cout << "[MODIFIED] " << path << "\n";
+            for (const auto& path : report.missing) std::cout << "[MISSING] " << path << "\n";
+            std::cout << "Integrity: files=" << report.files << " added=" << report.added.size()
+                      << " modified=" << report.modified.size() << " missing=" << report.missing.size() << "\n";
+            return report.matches() ? 0 : 1;
+        }
     }
 
     if (cmd == "preset" && argc >= 4) {
@@ -213,6 +304,39 @@ int main(int argc, char* argv[]) {
             return 0;
         }
         bool has_name = argc >= 5 && std::string(argv[4]).find("--") != 0;
+        if (action == "backup" && argc == 5 && has_name) {
+            auto status = apmod::backup_presets(mods_dir, fs::u8path(argv[4]));
+            if (!status.ok) {
+                std::cerr << "Error: " << status.message << "\n";
+                return 1;
+            }
+            std::cout << status.message << "\n";
+            return 0;
+        }
+        if (action == "restore" && has_name) {
+            bool replace = false, preview = false;
+            for (int i = 5; i < argc; ++i) {
+                const std::string flag = argv[i];
+                if (flag == "--replace" && !replace) replace = true;
+                else if (flag == "--dry-run" && !preview) preview = true;
+                else {
+                    print_usage(argv[0]);
+                    return 2;
+                }
+            }
+            auto result = apmod::restore_presets(mods_dir, fs::u8path(argv[4]), {replace, preview});
+            if (!result.ok) {
+                std::cerr << "Error: " << result.error << "\n";
+                return 1;
+            }
+            const auto& plan = result.value;
+            std::cout << (preview ? "Dry run: " : "") << "Presets: added=" << plan.added.size()
+                      << " replaced=" << plan.replaced.size() << " unchanged=" << plan.unchanged.size() << '\n';
+            for (const auto& name : plan.added) std::cout << "[ADD] " << name << '\n';
+            for (const auto& name : plan.replaced) std::cout << "[REPLACE] " << name << '\n';
+            if (!plan.damaged_copy.empty()) std::cout << "[KEEP DAMAGED] " << plan.damaged_copy.u8string() << '\n';
+            return 0;
+        }
         if (action == "save" && argc == 5 && has_name) {
             auto status = apmod::save_preset(mods_dir, argv[4]);
             if (!status.ok) {
@@ -225,8 +349,8 @@ int main(int argc, char* argv[]) {
         bool dry_run = std::string(argv[argc - 1]) == "--dry-run";
         int args = argc - (dry_run ? 1 : 0);
         if ((action == "apply" && args == 5 && has_name) || (action == "undo" && args == 4)) {
-            auto res = action == "apply" ? apmod::apply_preset(mods_dir, argv[4], dry_run)
-                                         : apmod::undo_preset(mods_dir, dry_run);
+            auto res = action == "apply" ? apmod::apply_preset(mods_dir, argv[4], {dry_run})
+                                         : apmod::undo_preset(mods_dir, {dry_run});
             if (!res.ok) {
                 std::cerr << "Error: " << res.error << "\n";
                 return 1;
@@ -240,21 +364,10 @@ int main(int argc, char* argv[]) {
     }
 
     if (cmd == "scan") {
-        CliIndexArgs args;
-        int rc = parse_index_flags(3, argc, argv, mods_dir, args);
-        if (rc == 2) {
-            print_usage(argv[0]);
-            return 2;
-        }
+        apmod::LibraryIndex idx;
+        int rc = read_index(3, argc, argv, mods_dir, idx);
+        if (rc == 2) print_usage(argv[0]);
         if (rc != 0) return rc;
-
-        auto res = apmod::index_mods_dir(mods_dir, args.options);
-        if (!res.ok) {
-            std::cerr << "Error: " << res.error << "\n";
-            return 1;
-        }
-
-        const auto& idx = res.value;
         for (const auto& im : idx.mods) {
             size_t ov = 0, res_cnt = 0, key_cnt = 0, const_cnt = 0;
             for (const auto& doc : im.inis) {
@@ -289,21 +402,10 @@ int main(int argc, char* argv[]) {
     }
 
     if (cmd == "doctor") {
-        CliIndexArgs args;
-        int rc = parse_index_flags(3, argc, argv, mods_dir, args);
-        if (rc == 2) {
-            print_usage(argv[0]);
-            return 2;
-        }
+        apmod::LibraryIndex idx;
+        int rc = read_index(3, argc, argv, mods_dir, idx);
+        if (rc == 2) print_usage(argv[0]);
         if (rc != 0) return rc;
-
-        auto res = apmod::index_mods_dir(mods_dir, args.options);
-        if (!res.ok) {
-            std::cerr << "Error: " << res.error << "\n";
-            return 1;
-        }
-
-        const auto& idx = res.value;
         for (const auto& im : idx.mods) {
             if (im.diagnostics.empty()) continue;
             std::cout << (im.info.enabled ? "[ON ] " : "[OFF] ") << im.info.name;
@@ -327,29 +429,20 @@ int main(int argc, char* argv[]) {
 
     if (cmd == "inspect" && argc >= 4) {
         const std::string query = argv[3];
-        CliIndexArgs args;
-        int rc = parse_index_flags(4, argc, argv, mods_dir, args);
-        if (rc == 2) {
-            print_usage(argv[0]);
-            return 2;
-        }
+        apmod::LibraryIndex idx;
+        int rc = read_index(4, argc, argv, mods_dir, idx);
+        if (rc == 2) print_usage(argv[0]);
         if (rc != 0) return rc;
 
-        auto res = apmod::index_mods_dir(mods_dir, args.options);
-        if (!res.ok) {
-            std::cerr << "Error: " << res.error << "\n";
-            return 1;
-        }
-
         const apmod::IndexedMod* found = nullptr;
-        for (const auto& im : res.value.mods) {
+        for (const auto& im : idx.mods) {
             if (im.info.name == query) {
                 found = &im;
                 break;
             }
         }
         if (!found) {
-            for (const auto& im : res.value.mods) {
+            for (const auto& im : idx.mods) {
                 if (im.info.display_name == query) {
                     found = &im;
                     break;

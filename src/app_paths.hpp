@@ -9,17 +9,21 @@
 
 namespace apmod::detail {
 
-inline std::string get_env_string(const char* name) {
+inline std::filesystem::path env_path(const char* name) {
 #ifdef _MSC_VER
-    char* buf = nullptr;
+    wchar_t* buf = nullptr;
     size_t len = 0;
-    if (_dupenv_s(&buf, &len, name) != 0 || !buf) return "";
-    std::string val(buf);
+    if (_wdupenv_s(&buf, &len, std::filesystem::path(name).c_str()) != 0 || !buf) return {};
+    std::filesystem::path val(buf);
     std::free(buf);
     return val;
 #else
-    const char* val = std::getenv(name);
-    return val ? std::string(val) : "";
+#ifdef _WIN32
+    const auto* val = _wgetenv(std::filesystem::path(name).c_str());
+#else
+    const auto* val = std::getenv(name);
+#endif
+    return val ? std::filesystem::path(val) : std::filesystem::path{};
 #endif
 }
 
