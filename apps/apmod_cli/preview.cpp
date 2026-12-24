@@ -147,7 +147,9 @@ int run_preview(int argc, char* argv[]) try {
                 }
             }
             throw std::runtime_error("A/B/A switch did not restore the first frame: different_pixels=" +
-                                     std::to_string(different) + " first_index=" + std::to_string(first));
+                                     std::to_string(different) + " first_index=" + std::to_string(first) +
+                                     " a_equals_b=" + std::to_string(frames[0] == frames[1]) +
+                                     " b_equals_return=" + std::to_string(frames[1] == frames[2]));
         }
         if (!fs::create_directory(output)) throw std::runtime_error("output directory already exists");
         write_bitmap(output / "01-A.bmp", frames[0]);

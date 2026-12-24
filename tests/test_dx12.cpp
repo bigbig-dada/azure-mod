@@ -200,7 +200,11 @@ static void test_character_switch() {
     if (view.skin_stats().dispatches || mixed.capture_switch() != frames || mixed.skin_stats().dispatches)
         throw std::runtime_error("static or bind pose incorrectly dispatched skinning");
     const auto poses = mixed.capture_switch({1, 1, -1});
-    if (poses[0] == poses[2]) throw std::runtime_error("opposite skin poses produced identical images");
+    if (poses[0] == poses[2])
+        throw std::runtime_error("opposite skin poses produced identical images; dispatches=" +
+                                 std::to_string(mixed.skin_stats().dispatches) +
+                                 " first_equals_static=" + std::to_string(poses[0] == frames[0]) +
+                                 " first_equals_second=" + std::to_string(poses[0] == poses[1]));
     if (poses[0] == frames[0]) throw std::runtime_error("nonzero skin pose did not deform the triangle");
     if (poses[1] != frames[1]) throw std::runtime_error("static slot changed while another slot was skinned");
     if (mixed.skin_stats().dispatches != 2)

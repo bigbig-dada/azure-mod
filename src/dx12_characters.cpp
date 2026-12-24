@@ -326,13 +326,13 @@ void Dx12Characters::draw(ID3D12GraphicsCommandList* list, std::size_t slot, flo
         !std::isfinite(aspect) || aspect <= 0 || !std::isfinite(zoom) || zoom <= 0)
         throw std::runtime_error("invalid character draw parameters");
     if (slot >= slots_.size() || slots_[slot].parts.empty()) throw std::runtime_error("invalid character slot");
-    list->SetPipelineState(pipeline_.Get());
-    list->SetGraphicsRootSignature(root_.Get());
-    list->SetDescriptorHeaps(1, heap_.GetAddressOf());
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     for (std::size_t index = 0; index < slots_[slot].parts.size(); ++index) {
         const auto vertices = pose_part(list, slot, index, pose, page);
         const auto& model = slots_[slot].parts[index];
+        list->SetPipelineState(pipeline_.Get());
+        list->SetGraphicsRootSignature(root_.Get());
+        list->SetDescriptorHeaps(1, heap_.GetAddressOf());
         // Fit the unit square to the shorter viewport dimension, including portrait views.
         const float view[] = {std::cos(yaw_radians), std::sin(yaw_radians),
                               std::cos(pitch_radians), std::sin(pitch_radians), zoom,
