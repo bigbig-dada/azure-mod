@@ -76,10 +76,13 @@ class FrameAnalysisTests(unittest.TestCase):
         modded = self.write("c.csv", "TimeInSeconds,MsBetweenPresents\n0,20\n0.02,20\n")
         report = analyzer.analyze([baseline, modded], ["A", "C"])
         self.assertEqual(report["baseline"], "A")
+        self.assertIsNone(report["series"][0]["fps_loss_percent"])
         self.assertAlmostEqual(report["series"][0]["avg_fps"], 100.0)
         self.assertAlmostEqual(report["series"][1]["avg_fps"], 50.0)
         self.assertAlmostEqual(report["series"][1]["fps_loss_percent"], 50.0)
-        self.assertIn("50.00%", analyzer.render_text(report))
+        rendered = analyzer.render_text(report)
+        self.assertIn("—", rendered)
+        self.assertIn("50.00%", rendered)
 
     def test_missing_time_column_uses_cumulative_time(self):
         path = self.write("notime.csv", "MsBetweenPresents\n10\n20\n30\n")

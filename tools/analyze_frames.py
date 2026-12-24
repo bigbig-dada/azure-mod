@@ -217,7 +217,7 @@ def analyze(
     names = labels or [chr(ord("A") + index) for index in range(len(captures))]
     series = [read_series(path, name) for path, name in zip(captures, names)]
     baseline = metrics(series[0]).avg_fps
-    measured = [metrics(item, baseline) for item in series]
+    measured = [metrics(item, None if index == 0 else baseline) for index, item in enumerate(series)]
     switches = switch_times or []
     if any(value < 0 or not math.isfinite(value) for value in switches):
         raise AnalysisError("switch times must be finite and non-negative")
