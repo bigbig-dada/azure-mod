@@ -19,6 +19,8 @@ struct OverrideEntry {
     std::string section;
     std::string hash;
     std::string first_index;
+    std::string index_count{};
+    bool static_match = true;
 };
 
 struct ResourceRef {

@@ -1,16 +1,15 @@
 #include "apmod/mod_index.hpp"
 #include "apmod/conflict_checker.hpp"
+#include "apmod/draw_matcher.hpp"
 #include "apmod/ini_parser.hpp"
 #include "apmod/mod_store.hpp"
-#include "text_util.hpp"
+#include "app_paths.hpp"
+#include "mod_files.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
-#include <cstdlib>
 #include <fstream>
-#include <iomanip>
-#include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -20,7 +19,7 @@ namespace apmod {
 
 namespace {
 
-constexpr const char* kCacheHeader = "APMOD_INDEX_V1";
+constexpr const char* kCacheHeader = "APMOD_INDEX_V2";
 
 struct CachedIniEntry {
     std::uintmax_t file_size = 0;
@@ -158,15 +157,13 @@ bool load_cache_file(const fs::path& cache_path, CacheMap& out_cache) {
             current = &slot;
             current_mod = std::move(mod_name);
         } else if (tag == "O") {
-            if (!current || parts.size() != 4) return false;
-            std::string sec, hash, first_idx;
-            if (!unescape_field(parts[1], sec) ||
-                !unescape_field(parts[2], hash) ||
-                !unescape_field(parts[3], first_idx)) {
+            if (!current || parts.size() != 6 || (parts[5] != "0" && parts[5] != "1")) return false;
+            OverrideEntry entry{current_mod, current->doc.rel_ini, {}, {}, {}};
+            if (!unescape_field(parts[1], entry.section) || !unescape_field(parts[2], entry.hash) ||
+                !unescape_field(parts[3], entry.first_index) || !unescape_field(parts[4], entry.index_count))
                 return false;
-            }
-            current->doc.overrides.push_back(
-                {current_mod, current->doc.rel_ini, std::move(sec), std::move(hash), std::move(first_idx)});
+            entry.static_match = parts[5] == "1";
+            current->doc.overrides.push_back(std::move(entry));
         } else if (tag == "R") {
             if (!current || parts.size() != 3) return false;
             std::string sec, fname;
@@ -231,7 +228,8 @@ bool save_cache_file(const fs::path& cache_path, const std::vector<FreshCacheIte
             for (const auto& ov : e.doc.overrides) {
                 out << "O\t" << escape_field(ov.section)
                     << '\t' << escape_field(ov.hash)
-                    << '\t' << escape_field(ov.first_index) << '\n';
+                    << '\t' << escape_field(ov.first_index)
+                    << '\t' << escape_field(ov.index_count) << '\t' << ov.static_match << '\n';
             }
             for (const auto& r : e.doc.resources) {
                 out << "R\t" << escape_field(r.section)
@@ -274,64 +272,12 @@ bool save_cache_file(const fs::path& cache_path, const std::vector<FreshCacheIte
     return true;
 }
 
-std::string get_env_string(const char* name) {
-#ifdef _MSC_VER
-    char* buf = nullptr;
-    size_t len = 0;
-    if (_dupenv_s(&buf, &len, name) != 0 || !buf) return "";
-    std::string val(buf);
-    std::free(buf);
-    return val;
-#else
-    const char* val = std::getenv(name);
-    return val ? std::string(val) : "";
-#endif
-}
-
-std::string fnv1a_hex64(const std::string& input) {
-    std::uint64_t hash = 14695981039346656037ULL;
-    for (unsigned char c : input) {
-        hash ^= c;
-        hash *= 1099511628211ULL;
-    }
-    std::ostringstream oss;
-    oss << std::hex << std::setfill('0') << std::setw(16) << hash;
-    return oss.str();
-}
-
-bool is_valid_hash(const std::string& h) {
-    if (h.size() != 8 && h.size() != 16) return false;
-    for (unsigned char c : h) {
-        if (!std::isxdigit(c)) return false;
-    }
-    return true;
-}
-
-std::string normalize_slashes(std::string s) {
-    for (char& c : s) {
-        if (c == '\\') c = '/';
-    }
-    return s;
-}
-
-bool has_absolute_prefix(const std::string& norm) {
-    if (norm.empty()) return false;
-    if (norm[0] == '/') return true;
-    if (norm.size() >= 2 &&
-        std::isalpha(static_cast<unsigned char>(norm[0])) &&
-        norm[1] == ':') {
-        return true;
-    }
-    return false;
-}
-
 } // namespace
 
 fs::path default_cache_path(const fs::path& mods_dir) {
+    using detail::get_env_string;
     std::error_code ec;
-    fs::path canonical = fs::weakly_canonical(mods_dir, ec);
-    std::string key_str = (ec ? mods_dir.lexically_normal() : canonical).generic_string();
-    std::string filename = "index_" + fnv1a_hex64(key_str) + ".cache";
+    std::string filename = "index_" + detail::library_id(mods_dir) + ".cache";
 
 #ifdef _WIN32
     std::string local_app = get_env_string("LOCALAPPDATA");
@@ -383,37 +329,14 @@ Result<LibraryIndex> index_mods_dir(const fs::path& mods_dir, const IndexOptions
         im.info = mod;
         if (mod.enabled) index.stats.enabled_mods++;
 
-        // Collect active .ini files inside mod.path deterministically.
-        std::vector<std::pair<std::string, fs::path>> ini_paths;
-        std::error_code ec;
-        fs::recursive_directory_iterator it(mod.path, fs::directory_options::skip_permission_denied, ec);
-        for (; it != fs::recursive_directory_iterator(); it.increment(ec)) {
-            if (ec) {
-                ec.clear();
-                continue;
-            }
-            std::string fname = it->path().filename().string();
-            if (it->is_directory(ec)) {
-                if (is_disabled_name(fname) || (!fname.empty() && fname.front() == '.')) {
-                    it.disable_recursion_pending();
-                }
-                continue;
-            }
-            if (!it->is_regular_file(ec)) continue;
-            if (is_disabled_name(fname)) continue;
-            if (detail::to_lower_ascii(it->path().extension().string()) != ".ini") continue;
-
-            std::error_code rel_ec;
-            fs::path rel = fs::relative(it->path(), mod.path, rel_ec);
-            std::string rel_str = rel_ec ? fname : rel.generic_string();
-            ini_paths.emplace_back(std::move(rel_str), it->path());
-        }
-
-        std::sort(ini_paths.begin(), ini_paths.end(), [](const auto& a, const auto& b) {
-            return a.first < b.first;
-        });
-
-        for (const auto& [rel_ini, abs_path] : ini_paths) {
+        const auto dir = detail::mod_root(mod.path);
+        if (!dir.ok) return {false, {}, dir.error};
+        const auto& root = dir.value;
+        auto files = detail::active_ini_files(root);
+        if (!files.ok) return {false, {}, files.error};
+        for (const auto& rel : files.value) {
+            const auto rel_ini = rel.generic_u8string();
+            const auto abs_path = root / rel;
             index.stats.ini_files++;
 
             std::error_code stat_ec;
@@ -442,7 +365,7 @@ Result<LibraryIndex> index_mods_dir(const fs::path& mods_dir, const IndexOptions
                 index.stats.cache_hits++;
             } else {
                 index.stats.cache_misses++;
-                doc = parse_ini_file_document(abs_path, mod.name, mod.path);
+                doc = parse_ini_file_document(abs_path, mod.name, root);
             }
 
             if (!options.cache_path.empty() && !stat_ec) {
@@ -513,7 +436,7 @@ Result<LibraryIndex> index_mods_dir(const fs::path& mods_dir, const IndexOptions
                     if (mod.enabled) {
                         enabled_overrides.push_back(ov);
                     }
-                    if (!is_valid_hash(ov.hash)) {
+                    if (!parse_draw_hash(ov.hash)) {
                         im.diagnostics.push_back({
                             DiagnosticSeverity::Warning,
                             DiagnosticCode::InvalidHash,
@@ -543,62 +466,18 @@ Result<LibraryIndex> index_mods_dir(const fs::path& mods_dir, const IndexOptions
                     }
                 }
 
-                fs::path ini_rel_dir = fs::path(doc.rel_ini).parent_path();
+                const auto ini_dir = fs::u8path(doc.rel_ini).parent_path();
                 for (const auto& res : doc.resources) {
-                    if (res.filename.empty()) {
-                        im.diagnostics.push_back({
-                            DiagnosticSeverity::Error,
-                            DiagnosticCode::MissingResource,
-                            mod.name,
-                            doc.rel_ini,
-                            res.section,
-                            "empty filename in [" + res.section + "]",
-                        });
-                        continue;
-                    }
-
-                    std::string norm = normalize_slashes(res.filename);
-                    if (has_absolute_prefix(norm)) {
-                        im.diagnostics.push_back({
-                            DiagnosticSeverity::Error,
-                            DiagnosticCode::UnsafeResourcePath,
-                            mod.name,
-                            doc.rel_ini,
-                            res.filename,
-                            "resource path escapes mod directory: " + res.filename +
-                                " ([" + res.section + "])",
-                        });
-                        continue;
-                    }
-
-                    fs::path joined_rel = (ini_rel_dir / fs::path(norm)).lexically_normal();
-                    bool escapes = joined_rel.is_absolute() ||
-                                   (!joined_rel.empty() && *joined_rel.begin() == "..");
-                    if (escapes) {
-                        im.diagnostics.push_back({
-                            DiagnosticSeverity::Error,
-                            DiagnosticCode::UnsafeResourcePath,
-                            mod.name,
-                            doc.rel_ini,
-                            res.filename,
-                            "resource path escapes mod directory: " + res.filename +
-                                " ([" + res.section + "])",
-                        });
-                        continue;
-                    }
-
-                    std::error_code res_ec;
-                    fs::path resolved = mod.path / joined_rel;
-                    if (!fs::is_regular_file(resolved, res_ec)) {
-                        im.diagnostics.push_back({
-                            DiagnosticSeverity::Error,
-                            DiagnosticCode::MissingResource,
-                            mod.name,
-                            doc.rel_ini,
-                            res.filename,
-                            "missing resource file '" + res.filename + "' ([" + res.section + "])",
-                        });
-                    }
+                    fs::path resolved;
+                    auto issue = detail::resolve_resource(root, ini_dir, res.filename, resolved);
+                    if (!issue) continue;
+                    std::string message;
+                    if (res.filename.empty()) message = "empty filename in [" + res.section + "]";
+                    else if (*issue == DiagnosticCode::UnsafeResourcePath)
+                        message = "unsafe resource path: " + res.filename + " ([" + res.section + "])";
+                    else message = "missing resource file '" + res.filename + "' ([" + res.section + "])";
+                    im.diagnostics.push_back({DiagnosticSeverity::Error, *issue, mod.name, doc.rel_ini,
+                                              res.filename.empty() ? res.section : res.filename, std::move(message)});
                 }
             }
 

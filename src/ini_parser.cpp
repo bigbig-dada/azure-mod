@@ -83,7 +83,8 @@ ParsedIni parse_ini_document(std::istream& in,
     SectionKind kind = SectionKind::Other;
 
     std::string cur_hash;
-    std::string cur_first_index;
+    std::string cur_first_index, cur_index_count;
+    bool static_match = true;
     bool has_resource_filename = false;
     std::string cur_resource_filename;
     KeybindEntry cur_keybind;
@@ -96,7 +97,8 @@ ParsedIni parse_ini_document(std::istream& in,
 
     auto flush = [&]() {
         if (kind == SectionKind::Override && !cur_hash.empty()) {
-            doc.overrides.push_back({mod_name, rel_ini, cur_section, cur_hash, cur_first_index});
+            doc.overrides.push_back({mod_name, rel_ini, cur_section, cur_hash, cur_first_index,
+                                     cur_index_count, static_match});
         } else if (kind == SectionKind::Resource && has_resource_filename) {
             doc.resources.push_back({cur_section, cur_resource_filename});
         } else if (kind == SectionKind::Key && has_keybind_fields) {
@@ -104,6 +106,8 @@ ParsedIni parse_ini_document(std::istream& in,
         }
         cur_hash.clear();
         cur_first_index.clear();
+        cur_index_count.clear();
+        static_match = true;
         has_resource_filename = false;
         cur_resource_filename.clear();
         cur_keybind = {};
@@ -173,15 +177,25 @@ ParsedIni parse_ini_document(std::istream& in,
         }
 
         size_t eq = 0;
-        if (!find_assignment_eq(line, eq)) continue;
+        if (!find_assignment_eq(line, eq)) {
+            if (kind == SectionKind::Override) static_match = false;
+            continue;
+        }
         std::string key = detail::to_lower_ascii(detail::trim(line.substr(0, eq)));
         std::string val = detail::trim(line.substr(eq + 1));
 
         if (kind == SectionKind::Override) {
             if (key == "hash") {
+                if (!cur_hash.empty() || val.empty()) static_match = false;
                 cur_hash = detail::to_lower_ascii(val);
-            } else if (key == "match_first_index") {
-                cur_first_index = val;
+            } else if (key == "match_first_index" || key == "match_index_count") {
+                auto& field = key == "match_first_index" ? cur_first_index : cur_index_count;
+                if (!field.empty() || val.empty()) static_match = false;
+                field = val;
+            } else if (key != "handling" && key != "drawindexed" && key != "ib" &&
+                       !detail::starts_with_ci(key, "vb") && !detail::starts_with_ci(key, "ps-t")) {
+                // Unknown conditions must not degrade to a hash-only match.
+                static_match = false;
             }
         } else if (kind == SectionKind::Resource) {
             if (key == "filename") {
@@ -211,7 +225,7 @@ ParsedIni parse_ini_file_document(const fs::path& ini_path,
                                   const fs::path& mod_root) {
     std::error_code ec;
     fs::path rel = fs::relative(ini_path, mod_root, ec);
-    std::string rel_str = ec ? ini_path.filename().string() : rel.generic_string();
+    std::string rel_str = ec ? ini_path.filename().u8string() : rel.generic_u8string();
 
     std::ifstream in(ini_path, std::ios::binary);
     if (!in) {

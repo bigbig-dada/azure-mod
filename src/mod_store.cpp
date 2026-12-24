@@ -1,4 +1,5 @@
 #include "apmod/mod_store.hpp"
+#include "mod_rename.hpp"
 #include "text_util.hpp"
 
 #include <algorithm>
@@ -19,22 +20,7 @@ std::string strip_disabled_prefix(const std::string& name) {
 
 bool is_safe_name(const std::string& name) {
     if (name.empty() || name == "." || name == "..") return false;
-    return name.find('/') == std::string::npos && name.find('\\') == std::string::npos;
-}
-
-static Status safe_rename(const fs::path& src, const fs::path& dst, const std::string& ok_msg) {
-    std::error_code ec;
-    if (fs::exists(dst, ec)) {
-        return {false, "target already exists: " + dst.filename().string()};
-    }
-    if (ec) {
-        return {false, "cannot inspect target: " + ec.message()};
-    }
-    fs::rename(src, dst, ec);
-    if (ec) {
-        return {false, "rename failed: " + ec.message()};
-    }
-    return {true, ok_msg};
+    return name.find_first_of("/\\:") == std::string::npos && name.find('\0') == std::string::npos;
 }
 
 // shortcut: manages top-level mod directories only (ignores dot-dirs and loose root .ini files);
@@ -42,13 +28,18 @@ static Status safe_rename(const fs::path& src, const fs::path& dst, const std::s
 Result<std::vector<ModInfo>> list_mods(const fs::path& mods_dir) {
     std::error_code ec;
     if (!fs::is_directory(mods_dir, ec)) {
-        return {false, {}, "mods_dir is not a directory: " + mods_dir.string()};
+        return {false, {}, "mods_dir is not a directory: " + mods_dir.u8string()};
     }
 
     std::vector<ModInfo> mods;
-    for (const auto& entry : fs::directory_iterator(mods_dir, ec)) {
-        if (!entry.is_directory(ec)) continue;
-        std::string name = entry.path().filename().string();
+    fs::directory_iterator it(mods_dir, ec);
+    for (; !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        const auto& entry = *it;
+        if (!entry.is_directory(ec)) {
+            if (ec && ec != std::errc::no_such_file_or_directory) break;
+            continue;
+        }
+        std::string name = entry.path().filename().u8string();
         if (!name.empty() && name.front() == '.') continue;
         bool enabled = !is_disabled_name(name);
         std::string display = enabled ? name : strip_disabled_prefix(name);
@@ -67,14 +58,14 @@ Result<std::vector<ModInfo>> list_mods(const fs::path& mods_dir) {
 Status set_mod_enabled(const fs::path& mods_dir, const std::string& name, bool enable) {
     std::error_code ec;
     if (!fs::is_directory(mods_dir, ec)) {
-        return {false, "mods_dir is not a directory: " + mods_dir.string()};
+        return {false, "mods_dir is not a directory: " + mods_dir.u8string()};
     }
     if (!is_safe_name(name)) {
         return {false, "invalid mod name: " + name};
     }
 
-    fs::path direct = mods_dir / name;
-    fs::path prefixed = mods_dir / ("DISABLED_" + name);
+    fs::path direct = mods_dir / fs::u8path(name);
+    fs::path prefixed = mods_dir / fs::u8path("DISABLED_" + name);
 
     if (enable) {
         if (fs::is_directory(direct, ec)) {
@@ -85,10 +76,10 @@ Status set_mod_enabled(const fs::path& mods_dir, const std::string& name, bool e
             if (!is_safe_name(target)) {
                 return {false, "cannot derive target name from: " + name};
             }
-            return safe_rename(direct, mods_dir / target, "Enabled: " + target);
+            return detail::safe_rename(direct, mods_dir / fs::u8path(target), "Enabled: " + target);
         }
         if (fs::is_directory(prefixed, ec)) {
-            return safe_rename(prefixed, direct, "Enabled: " + name);
+            return detail::safe_rename(prefixed, direct, "Enabled: " + name);
         }
         return {false, "mod not found: " + name};
     }
@@ -97,7 +88,7 @@ Status set_mod_enabled(const fs::path& mods_dir, const std::string& name, bool e
         if (is_disabled_name(name)) {
             return {true, "Already disabled: " + name};
         }
-        return safe_rename(direct, prefixed, "Disabled: DISABLED_" + name);
+        return detail::safe_rename(direct, prefixed, "Disabled: DISABLED_" + name);
     }
     if (fs::is_directory(prefixed, ec)) {
         return {true, "Already disabled: DISABLED_" + name};

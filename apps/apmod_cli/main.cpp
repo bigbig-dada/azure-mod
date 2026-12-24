@@ -2,6 +2,12 @@
 #include "apmod/hash_catalog.hpp"
 #include "apmod/mod_index.hpp"
 #include "apmod/mod_store.hpp"
+#include "apmod/player_log.hpp"
+#include "apmod/presets.hpp"
+#include "bench.hpp"
+#ifdef _WIN32
+#include "preview.hpp"
+#endif
 
 #include <iostream>
 #include <string>
@@ -14,8 +20,15 @@ void print_usage(const char* prog) {
     std::cerr << "Usage:\n"
               << "  " << prog << " <mods_dir> list\n"
               << "  " << prog << " <mods_dir> check\n"
+              << "  " << prog << " <player_log> check-dx12\n"
+              << "  " << prog << " <mods_dir> bench <mod_a> <mod_b> [--iterations <n>] [--budget-mib <n>] [--draw <hash> <first_index> <index_count>]... [--dx12 [--warp]]\n"
+              << "  " << prog << " <mods_dir> preview <mod_a> <mod_b> [--warp] [--bench-skin | [--pose <-1..1>] [--capture <new_dir> [--draw <hash> <first_index> <index_count> (twice)]]]  (Windows DX12)\n"
               << "  " << prog << " <mods_dir> enable <mod_name>\n"
               << "  " << prog << " <mods_dir> disable <mod_name>\n"
+              << "  " << prog << " <mods_dir> preset list\n"
+              << "  " << prog << " <mods_dir> preset save <name>\n"
+              << "  " << prog << " <mods_dir> preset apply <name> [--dry-run]\n"
+              << "  " << prog << " <mods_dir> preset undo [--dry-run]\n"
               << "  " << prog << " <mods_dir> scan [--catalog <file>] [--cache <file> | --no-cache]\n"
               << "  " << prog << " <mods_dir> doctor [--catalog <file>] [--cache <file> | --no-cache]\n"
               << "  " << prog << " <mods_dir> inspect <mod_name> [--catalog <file>] [--cache <file> | --no-cache]\n";
@@ -42,7 +55,7 @@ int parse_index_flags(int start_idx,
         std::string flag = argv[i];
         if (flag == "--catalog") {
             if (i + 1 >= argc) return 2;
-            auto cat_res = apmod::load_hash_catalog_file(argv[++i]);
+            auto cat_res = apmod::load_hash_catalog_file(fs::u8path(argv[++i]));
             if (!cat_res.ok) {
                 std::cerr << "Error: " << cat_res.error << "\n";
                 return 1;
@@ -54,7 +67,7 @@ int parse_index_flags(int start_idx,
             out.options.catalog = &out.catalog;
         } else if (flag == "--cache") {
             if (i + 1 >= argc || saw_no_cache) return 2;
-            out.options.cache_path = argv[++i];
+            out.options.cache_path = fs::u8path(argv[++i]);
             saw_cache = true;
         } else if (flag == "--no-cache") {
             if (saw_cache) return 2;
@@ -79,14 +92,55 @@ std::string join_strings(const std::vector<std::string>& items, const std::strin
 
 } // namespace
 
+#ifdef _WIN32
+int wmain(int argc, wchar_t* args[]) {
+    std::vector<std::string> utf8(argc);
+    std::vector<char*> pointers(argc);
+    for (int i = 0; i < argc; ++i) {
+        utf8[i] = fs::path(args[i]).u8string();
+        pointers[i] = utf8[i].data();
+    }
+    auto argv = pointers.data();
+#else
 int main(int argc, char* argv[]) {
+#endif
     if (argc < 3) {
         print_usage(argv[0]);
         return 2;
     }
 
-    const fs::path mods_dir = argv[1];
     const std::string cmd = argv[2];
+    if (cmd == "check-dx12" && argc == 3) {
+        auto res = apmod::detect_direct3d(fs::u8path(argv[1]));
+        if (!res.ok) {
+            std::cerr << "Error: " << res.error << "\n";
+            return 1;
+        }
+        std::cout << "Unity: backend=D3D" << res.value.major << " line=" << res.value.line << "\n";
+        if (res.value.major != 12) {
+            std::cerr << "Error: Direct3D 12 is not active in this log.\n";
+            return 1;
+        }
+        return 0;
+    }
+
+    const auto mods_dir = fs::u8path(argv[1]);
+    if (cmd == "bench") {
+        int rc = run_bench(argc, argv);
+        if (rc == 2) print_usage(argv[0]);
+        return rc;
+    }
+
+    if (cmd == "preview") {
+#ifdef _WIN32
+        int rc = run_preview(argc, argv);
+        if (rc == 2) print_usage(argv[0]);
+        return rc;
+#else
+        std::cerr << "Error: preview requires Windows and Direct3D 12.\n";
+        return 1;
+#endif
+    }
 
     if (cmd == "list" && argc == 3) {
         auto res = apmod::list_mods(mods_dir);
@@ -122,6 +176,10 @@ int main(int argc, char* argv[]) {
                           << (c.a.first_index.empty() ? "*" : c.a.first_index) << " vs "
                           << (c.b.first_index.empty() ? "*" : c.b.first_index) << ")";
             }
+            if (!c.a.index_count.empty() || !c.b.index_count.empty()) {
+                std::cout << " (index_count: " << (c.a.index_count.empty() ? "*" : c.a.index_count)
+                          << " vs " << (c.b.index_count.empty() ? "*" : c.b.index_count) << ")";
+            }
             std::cout << "\n"
                       << "  1) " << c.a.mod_name << " -> " << c.a.rel_ini << " [" << c.a.section << "]\n"
                       << "  2) " << c.b.mod_name << " -> " << c.b.rel_ini << " [" << c.b.section << "]\n";
@@ -140,6 +198,45 @@ int main(int argc, char* argv[]) {
         }
         std::cout << status.message << "\n";
         return 0;
+    }
+
+    if (cmd == "preset" && argc >= 4) {
+        const std::string action = argv[3];
+        if (action == "list" && argc == 4) {
+            auto res = apmod::list_presets(mods_dir);
+            if (!res.ok) {
+                std::cerr << "Error: " << res.error << "\n";
+                return 1;
+            }
+            for (const auto& name : res.value) std::cout << name << "\n";
+            std::cout << "Total: " << res.value.size() << " preset(s).\n";
+            return 0;
+        }
+        bool has_name = argc >= 5 && std::string(argv[4]).find("--") != 0;
+        if (action == "save" && argc == 5 && has_name) {
+            auto status = apmod::save_preset(mods_dir, argv[4]);
+            if (!status.ok) {
+                std::cerr << "Error: " << status.message << "\n";
+                return 1;
+            }
+            std::cout << "Saved preset: " << argv[4] << "\n";
+            return 0;
+        }
+        bool dry_run = std::string(argv[argc - 1]) == "--dry-run";
+        int args = argc - (dry_run ? 1 : 0);
+        if ((action == "apply" && args == 5 && has_name) || (action == "undo" && args == 4)) {
+            auto res = action == "apply" ? apmod::apply_preset(mods_dir, argv[4], dry_run)
+                                         : apmod::undo_preset(mods_dir, dry_run);
+            if (!res.ok) {
+                std::cerr << "Error: " << res.error << "\n";
+                return 1;
+            }
+            for (const auto& change : res.value) {
+                std::cout << change.from << " -> " << change.to << "\n";
+            }
+            std::cout << (dry_run ? "Dry run: " : "Changed: ") << res.value.size() << " mod(s).\n";
+            return 0;
+        }
     }
 
     if (cmd == "scan") {
@@ -282,6 +379,7 @@ int main(int argc, char* argv[]) {
             for (const auto& ov : doc.overrides) {
                 std::cout << "      [Override] " << ov.section << " hash=" << ov.hash;
                 if (!ov.first_index.empty()) std::cout << " first_index=" << ov.first_index;
+                if (!ov.index_count.empty()) std::cout << " index_count=" << ov.index_count;
                 std::cout << "\n";
             }
             for (const auto& r : doc.resources) {

@@ -1,7 +1,8 @@
 #include "apmod/conflict_checker.hpp"
 #include "apmod/ini_parser.hpp"
+#include "apmod/draw_matcher.hpp"
 #include "apmod/mod_store.hpp"
-#include "text_util.hpp"
+#include "mod_files.hpp"
 
 #include <algorithm>
 #include <unordered_map>
@@ -39,9 +40,11 @@ std::vector<Conflict> find_conflicts(const std::vector<OverrideEntry>& entries) 
                 const auto& b = list[j];
                 if (a.mod_name == b.mod_name) continue;
 
-                bool idx_clash = a.first_index.empty() || b.first_index.empty() ||
-                                 a.first_index == b.first_index;
-                if (idx_clash) {
+                const auto overlaps = [](const std::string& x, const std::string& y) {
+                    const auto left = parse_draw_index(x), right = parse_draw_index(y);
+                    return !left || !right || left == right;
+                };
+                if (overlaps(a.first_index, b.first_index) && overlaps(a.index_count, b.index_count)) {
                     conflicts.push_back({h, a, b});
                 }
             }
@@ -56,37 +59,30 @@ Result<CheckReport> check_mods_dir(const fs::path& mods_dir) {
         return {false, {}, mods_res.error};
     }
 
+    return check_mods(mods_res.value);
+}
+
+Result<CheckReport> check_mods(const std::vector<ModInfo>& mods) {
     CheckReport report;
     std::vector<OverrideEntry> all_entries;
 
-    for (const auto& mod : mods_res.value) {
+    for (const auto& mod : mods) {
         if (!mod.enabled) continue;
         report.enabled_mods++;
 
-        std::error_code ec;
-        fs::recursive_directory_iterator it(mod.path, fs::directory_options::skip_permission_denied, ec);
-        for (; it != fs::recursive_directory_iterator(); it.increment(ec)) {
-            if (ec) {
-                ec.clear();
-                continue;
-            }
-            std::string fname = it->path().filename().string();
-            if (it->is_directory(ec)) {
-                if (is_disabled_name(fname)) it.disable_recursion_pending();
-                continue;
-            }
-            if (!it->is_regular_file(ec)) continue;
-            if (is_disabled_name(fname)) continue;
-            if (detail::to_lower_ascii(it->path().extension().string()) != ".ini") continue;
-
+        const auto dir = detail::mod_root(mod.path);
+        if (!dir.ok) return {false, {}, dir.error};
+        const auto files = detail::active_ini_files(dir.value);
+        if (!files.ok) return {false, {}, files.error};
+        for (const auto& rel : files.value) {
             report.ini_files++;
-            auto parsed = parse_ini_file(it->path(), mod.name, mod.path);
+            auto parsed = parse_ini_file(dir.value / rel, mod.name, dir.value);
             all_entries.insert(all_entries.end(), parsed.begin(), parsed.end());
         }
     }
 
     report.conflicts = find_conflicts(all_entries);
-    return {true, std::move(report), ""};
+    return {true, std::move(report), {}};
 }
 
 } // namespace apmod

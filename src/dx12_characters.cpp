@@ -1,0 +1,252 @@
+#include "dx12_characters.hpp"
+
+#include <climits>
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+
+namespace apmod {
+namespace {
+
+using dx12::ComPtr;
+using dx12::Resource;
+
+constexpr char shader[] = R"(
+    cbuffer View : register(b0) { float2 rotation; float2 scale; float srgb; };
+    Texture2D<float4> atlas : register(t0);
+    SamplerState atlasSampler : register(s0);
+
+    struct Surface {
+        float4 position : SV_POSITION;
+        float3 normal : NORMAL;
+        float2 uv : TEXCOORD0;
+    };
+
+    float3 rotateY(float3 v) {
+        return float3(rotation.x * v.x + rotation.y * v.z, v.y,
+                      rotation.x * v.z - rotation.y * v.x);
+    }
+
+    Surface vs(float3 position : POSITION, float3 normal : NORMAL, float2 uv : TEXCOORD0) {
+        float3 p = rotateY(position);
+        Surface result;
+        result.position = float4(p.xy * scale, 0.5 - 0.5 * p.z, 1.0);
+        result.normal = rotateY(normal);
+        result.uv = uv;
+        return result;
+    }
+
+    float4 ps(Surface surface) : SV_TARGET {
+        float4 color = atlas.Sample(atlasSampler, surface.uv);
+        clip(color.a - 0.5);
+        float3 n = normalize(surface.normal);
+        float3 light = normalize(float3(-0.32, 0.68, 0.78));
+        float key = saturate(0.8 * dot(n, light) + 0.2);
+        float rim = 1.0 - saturate(abs(n.z));
+        float3 lit = color.rgb * (0.73 + 0.30 * key) + float3(0.065, 0.075, 0.10) * rim * rim;
+        // An sRGB SRV decodes on sample, but our UNORM output does not re-encode.
+        lit = saturate(lit);
+        if (srgb) lit = (lit <= 0.0031308) ? 12.92 * lit : 1.055 * pow(lit, 1.0 / 2.4) - 0.055;
+        return float4(lit, 1.0);
+    }
+)";
+
+ComPtr<ID3D12RootSignature> character_root(ID3D12Device* device) {
+    D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+    D3D12_ROOT_PARAMETER params[2]{};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants = {0, 0, 5};
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[1].DescriptorTable = {1, &range};
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    // Point sampling keeps adjacent palette entries from bleeding into one another.
+    D3D12_STATIC_SAMPLER_DESC sampler{};
+    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.MaxAnisotropy = 1;
+    sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_ROOT_SIGNATURE_DESC desc{2, params, 1, &sampler,
+                                   D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+    return dx12::create_root_signature(device, desc);
+}
+
+ComPtr<ID3D12PipelineState> character_pipeline(ID3D12Device* device, ID3D12RootSignature* root) {
+    auto vs = dx12::compile_shader(shader, "vs", "vs_5_0");
+    auto ps = dx12::compile_shader(shader, "ps", "ps_5_0");
+    const D3D12_INPUT_ELEMENT_DESC inputs[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(MeshVertex, position),
+         D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(MeshVertex, normal),
+         D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, offsetof(MeshVertex, uv),
+         D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}
+    };
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
+    pso.pRootSignature = root;
+    pso.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+    pso.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+    pso.InputLayout = {inputs, 3};
+    pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pso.RasterizerState.DepthClipEnable = TRUE;
+    pso.DepthStencilState.DepthEnable = TRUE;
+    pso.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    pso.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+    pso.BlendState.RenderTarget[0] = {FALSE, FALSE, D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD,
+                                     D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD,
+                                     D3D12_LOGIC_OP_NOOP, D3D12_COLOR_WRITE_ENABLE_ALL};
+    pso.NumRenderTargets = 1;
+    pso.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    pso.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+    pso.SampleMask = UINT_MAX;
+    pso.SampleDesc.Count = 1;
+    ComPtr<ID3D12PipelineState> pipeline;
+    dx12::check(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&pipeline)), "CreateGraphicsPipelineState");
+    return pipeline;
+}
+
+Resource upload_buffer(ID3D12Device* device, ID3D12GraphicsCommandList* list, const void* data,
+                       UINT bytes, D3D12_RESOURCE_STATES state, Resource& staging) {
+    auto buffer = dx12::buffer(device, bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+    staging = dx12::buffer(device, bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    D3D12_RANGE no_read{0, 0};
+    void* mapped = nullptr;
+    dx12::check(staging->Map(0, &no_read, &mapped), "Map geometry upload");
+    std::memcpy(mapped, data, bytes);
+    staging->Unmap(0, nullptr);
+    list->CopyBufferRegion(buffer.Get(), 0, staging.Get(), 0, bytes);
+    dx12::transition(list, buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, state);
+    return buffer;
+}
+
+} // namespace
+
+Dx12Characters::Dx12Characters(ID3D12Device* device, ID3D12CommandQueue* queue, const ResidentSet& resources,
+                               const std::array<CharacterModel, 2>& models) {
+    if (!device || !queue || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT)
+        throw std::runtime_error("character upload requires a device and direct queue");
+    root_ = character_root(device);
+    pipeline_ = character_pipeline(device, root_.Get());
+    heap_ = dx12::create_srv_heap(device, 2);
+    const auto stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    auto cpu = heap_->GetCPUDescriptorHandleForHeapStart();
+    auto gpu = heap_->GetGPUDescriptorHandleForHeapStart();
+
+    ComPtr<ID3D12CommandAllocator> allocator;
+    auto list = dx12::create_direct_list(device, allocator, nullptr);
+    std::array<Buffers, 2> staging;
+    for (std::size_t i = 0; i < models.size(); ++i) {
+        const auto& model = models[i];
+        if (model.texture >= resources.assets.size()) throw std::runtime_error("invalid character texture index");
+        if (model.vertices.empty() || model.indices.empty() || model.indices.size() % 3 != 0 ||
+            model.vertices.size() > UINT_MAX / sizeof(MeshVertex) || model.indices.size() > UINT_MAX / sizeof(std::uint32_t))
+            throw std::runtime_error("invalid character geometry size");
+        for (auto index : model.indices) {
+            if (index >= model.vertices.size()) throw std::runtime_error("invalid character vertex index");
+        }
+
+        auto& slot = slots_[i];
+        const auto vb_size = static_cast<UINT>(model.vertices.size() * sizeof(MeshVertex));
+        const auto ib_size = static_cast<UINT>(model.indices.size() * sizeof(std::uint32_t));
+        auto vertex_state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+        if (!model.bones.empty()) {
+            if (model.bones.size() > max_bones || model.skin.size() != model.vertices.size() ||
+                model.vertices.size() > 65535 * 64) throw std::runtime_error("invalid skin size");
+            for (const auto& skin : model.skin) {
+                for (auto joint : skin.joints) {
+                    if (joint >= model.bones.size()) throw std::runtime_error("invalid skin joint");
+                }
+            }
+            slot.bones = model.bones;
+            vertex_state |= D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            slot.buffers.weights = upload_buffer(device, list.Get(), model.skin.data(),
+                static_cast<UINT>(model.skin.size() * sizeof(SkinWeights)),
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, staging[i].weights);
+            slot.skinned = dx12::buffer(device, vb_size, D3D12_HEAP_TYPE_DEFAULT,
+                                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            const auto bytes = slot.bones.size() * sizeof(BoneMatrix);
+            if (bytes > palette_stride_) palette_stride_ = bytes;
+        }
+        slot.buffers.vertices = upload_buffer(device, list.Get(), model.vertices.data(), vb_size,
+                                             vertex_state, staging[i].vertices);
+        slot.buffers.indices = upload_buffer(device, list.Get(), model.indices.data(), ib_size,
+            D3D12_RESOURCE_STATE_INDEX_BUFFER, staging[i].indices);
+        slot.buffers.texture = dx12::upload_texture(device, list.Get(), resources.assets[model.texture], cpu,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, staging[i].texture);
+        const auto format = slot.buffers.texture->GetDesc().Format;
+        slot.srgb = format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+                    format == DXGI_FORMAT_BC1_UNORM_SRGB || format == DXGI_FORMAT_BC2_UNORM_SRGB ||
+                    format == DXGI_FORMAT_BC3_UNORM_SRGB || format == DXGI_FORMAT_BC7_UNORM_SRGB;
+        slot.vertex_view = {slot.buffers.vertices->GetGPUVirtualAddress(), vb_size, sizeof(MeshVertex)};
+        slot.index_view = {slot.buffers.indices->GetGPUVirtualAddress(), ib_size, DXGI_FORMAT_R32_UINT};
+        slot.index_count = static_cast<UINT>(model.indices.size());
+        slot.srv = gpu;
+        cpu.ptr += stride;
+        gpu.ptr += stride;
+    }
+    if (palette_stride_) {
+        skinner_.emplace(device);
+        palettes_ = dx12::buffer(device, palette_count * palette_stride_, D3D12_HEAP_TYPE_UPLOAD,
+                                 D3D12_RESOURCE_STATE_GENERIC_READ);
+        const D3D12_RANGE no_read{};
+        dx12::check(palettes_->Map(0, &no_read, &mapped_), "Map bone palettes");
+    }
+    dx12::execute_and_wait(device, queue, list.Get());
+}
+
+D3D12_VERTEX_BUFFER_VIEW Dx12Characters::pose_vertices(ID3D12GraphicsCommandList* list, std::size_t slot,
+                                                       float pose, std::size_t page) {
+    if (!list || slot >= slots_.size() || page >= palette_count || !(pose >= -1 && pose <= 1))
+        throw std::runtime_error("invalid character pose parameters");
+    auto& model = slots_[slot];
+    auto view = model.vertex_view;
+    if (!model.skinned || pose == 0) return view;
+    view.BufferLocation = model.skinned->GetGPUVirtualAddress();
+    if (pose == model.cached_pose) {
+        ++stats_.reused;
+        return view;
+    }
+
+    // Compose in cached memory: reading parent transforms from an upload heap can be very slow.
+    BonePalette palette;
+    build_palette(model.bones, pose, palette);
+    const auto offset = page * palette_stride_;
+    std::memcpy(static_cast<std::byte*>(mapped_) + offset, palette.data(), model.bones.size() * sizeof(BoneMatrix));
+    constexpr auto vb = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+    constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    if (model.cached_pose != 0) dx12::transition(list, model.skinned.Get(), vb, uav);
+    skinner_->dispatch(list, view.SizeInBytes / view.StrideInBytes, model.vertex_view.BufferLocation,
+                       model.buffers.weights->GetGPUVirtualAddress(), palettes_->GetGPUVirtualAddress() + offset,
+                       view.BufferLocation);
+    dx12::transition(list, model.skinned.Get(), uav, vb);
+    model.cached_pose = pose;
+    ++stats_.dispatches;
+    return view;
+}
+
+void Dx12Characters::draw(ID3D12GraphicsCommandList* list, std::size_t slot, float yaw_radians, float aspect,
+                          float pose, std::size_t page) {
+    if (!std::isfinite(yaw_radians) || !std::isfinite(aspect) || aspect <= 0)
+        throw std::runtime_error("invalid character draw parameters");
+    const auto vertices = pose_vertices(list, slot, pose, page);
+    const auto& model = slots_[slot];
+    // Fit the unit square to the shorter viewport dimension, including portrait views.
+    const float view[] = {std::cos(yaw_radians), std::sin(yaw_radians),
+                          aspect > 1.0f ? 1.0f / aspect : 1.0f, aspect < 1.0f ? aspect : 1.0f,
+                          model.srgb ? 1.0f : 0.0f};
+    list->SetPipelineState(pipeline_.Get());
+    list->SetGraphicsRootSignature(root_.Get());
+    list->SetDescriptorHeaps(1, heap_.GetAddressOf());
+    list->SetGraphicsRoot32BitConstants(0, 5, view, 0);
+    list->SetGraphicsRootDescriptorTable(1, model.srv);
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    list->IASetVertexBuffers(0, 1, &vertices);
+    list->IASetIndexBuffer(&model.index_view);
+    list->DrawIndexedInstanced(model.index_count, 1, 0, 0, 0);
+}
+
+} // namespace apmod

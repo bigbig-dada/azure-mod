@@ -7,34 +7,72 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(apmod_core STATIC
     src/ini_parser.cpp
+    src/player_log.cpp
     src/mod_store.cpp
     src/conflict_checker.cpp
     src/hash_catalog.cpp
+    src/mod_files.cpp
     src/mod_index.cpp
+    src/presets.cpp
+    src/dds.cpp
+    src/resident.cpp
+    src/character.cpp
+    src/draw_matcher.cpp
 )
 target_include_directories(apmod_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
-add_executable(apmod apps/apmod_cli/main.cpp)
+add_executable(apmod apps/apmod_cli/main.cpp apps/apmod_cli/bench.cpp)
 target_link_libraries(apmod PRIVATE apmod_core)
 
-foreach(tgt IN ITEMS apmod_core apmod)
+if(MINGW)
+    target_link_options(apmod PRIVATE -municode)
+endif()
+
+if(WIN32)
+    target_sources(apmod_core PRIVATE
+        src/dx12_util.cpp
+        src/dx12_probe.cpp
+        src/dx12_skinner.cpp
+        src/dx12_characters.cpp
+        src/dx12_view.cpp
+    )
+    target_link_libraries(apmod_core PRIVATE d3d12 dxgi d3dcompiler dxguid)
+    target_sources(apmod PRIVATE apps/apmod_cli/preview.cpp)
+    target_include_directories(apmod PRIVATE src)
+    target_link_libraries(apmod PRIVATE user32)
+endif()
+
+include(CTest)
+set(apmod_targets apmod_core apmod)
+if(BUILD_TESTING)
+    set(test_suites core dds resident character draw_matcher)
+    if(WIN32)
+        list(APPEND test_suites dx12 skinner)
+        find_package(Python3 QUIET COMPONENTS Interpreter)
+        if(Python3_Interpreter_FOUND)
+            add_test(NAME cli_preview COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_preview.py $<TARGET_FILE:apmod>)
+        endif()
+    else()
+        add_test(NAME cli_bench COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bench.sh $<TARGET_FILE:apmod>)
+    endif()
+    foreach(suite IN LISTS test_suites)
+        add_executable(test_${suite} tests/test_${suite}.cpp)
+        target_link_libraries(test_${suite} PRIVATE apmod_core)
+        if(suite STREQUAL "dx12" OR suite STREQUAL "skinner")
+            target_include_directories(test_${suite} PRIVATE src)
+        endif()
+        add_test(NAME ${suite}_unit_tests COMMAND test_${suite})
+        list(APPEND apmod_targets test_${suite})
+    endforeach()
+endif()
+
+foreach(tgt IN LISTS apmod_targets)
     if(MSVC)
         target_compile_options(${tgt} PRIVATE /W4 /utf-8)
     else()
         target_compile_options(${tgt} PRIVATE -Wall -Wextra -Wpedantic)
     endif()
 endforeach()
-
-include(CTest)
-if(BUILD_TESTING)
-    add_executable(test_core tests/test_core.cpp)
-    target_link_libraries(test_core PRIVATE apmod_core)
-    if(MSVC)
-        target_compile_options(test_core PRIVATE /W4 /utf-8)
-    else()
-        target_compile_options(test_core PRIVATE -Wall -Wextra -Wpedantic)
-    endif()
-    add_test(NAME core_unit_tests COMMAND test_core)
-endif()

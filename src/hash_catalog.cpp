@@ -78,7 +78,7 @@ Result<HashCatalog> load_hash_catalog_stream(std::istream& in) {
 Result<HashCatalog> load_hash_catalog_file(const fs::path& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
-        return {false, {}, "cannot open hash catalog: " + path.string()};
+        return {false, {}, "cannot open hash catalog: " + path.u8string()};
     }
     return load_hash_catalog_stream(in);
 }

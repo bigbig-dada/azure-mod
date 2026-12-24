@@ -3,8 +3,11 @@
 #include "apmod/ini_parser.hpp"
 #include "apmod/mod_index.hpp"
 #include "apmod/mod_store.hpp"
+#include "apmod/player_log.hpp"
+#include "apmod/presets.hpp"
 
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -56,6 +59,41 @@ static bool has_diag(const apmod::IndexedMod& m, apmod::DiagnosticCode code) {
         if (d.code == code) return true;
     }
     return false;
+}
+
+static void test_player_log() {
+    TempDir tmp;
+    const auto path = tmp.path / "Player.log";
+    CHECK(!apmod::detect_direct3d(path).ok);
+    auto detect = [&](const std::string& log) {
+        write_text(path, log);
+        return apmod::detect_direct3d(path);
+    };
+
+    const std::string dx12 = "\xEF\xBB\xBF" "Direct3D:\r\n    Version:  Direct3D 12 [level 12.1]\r\n";
+    const std::string dx11 = "Direct3D:\n\tVersion: Direct3D 11.0 [level 12.0]\n";
+    auto result = detect(dx12 + "Renderer: GPU\nD3D11 supported\n");
+    CHECK(result.ok && result.value.major == 12 && result.value.line == 2);
+    result = detect(dx12 + "GfxDevice: creating device client; threaded=1\n" + dx11);
+    CHECK(result.ok && result.value.major == 11 && result.value.line == 5);
+    result = detect(dx11 + "Direct3D:\nVersion: Direct3D 12.0");
+    CHECK(result.ok && result.value.major == 12 && result.value.line == 4);
+
+    CHECK(!detect("").ok);
+    CHECK(!detect("-force-d3d12\nD3D12 failed\nVersion: Direct3D 12.0\n").ok);
+    CHECK(!detect("Direct3D:\nRenderer: GPU\nVersion: Direct3D 12.0\n").ok);
+    CHECK(!detect(dx12 + "Initialize engine version: 6000.0.1f1\n").ok);
+    CHECK(!detect(dx12 + "GfxDevice: creating device client; threaded=1\n").ok);
+    CHECK(!detect(dx12 + "Vulkan:\n").ok);
+    CHECK(!detect(dx12 + "OpenGL:\n").ok);
+    CHECK(!detect(dx12 + "Direct3D:\n").ok);
+    CHECK(!detect(dx12 + "Direct3D:\nVersion: Direct3D 120\n").ok);
+    CHECK(!detect("Direct3D:\nVersion: Direct3D 12.0 failed\n").ok);
+
+    const std::string long_line(32768, ' ');
+    CHECK(!detect("Direct3D:\nVersion: Direct3D 12.0" + long_line + "failed\n").ok);
+    result = detect("Trace:" + long_line + "\n" + dx11);
+    CHECK(result.ok && result.value.major == 11 && result.value.line == 3);
 }
 
 static void test_ini_parser() {
@@ -205,6 +243,8 @@ static void test_conflict_rules() {
         {"ModE", "e.ini", "TextureOverrideSub", "deadbeef", "600"},
     };
 
+    entries.push_back({"Nova", "a.ini", "TextureOverride", "ab000001", "0", "12"});
+    entries.push_back({"Ember", "b.ini", "TextureOverride", "ab000001", "0", "15"});
     auto conflicts = apmod::find_conflicts(entries);
     CHECK(conflicts.size() == 3);
     if (conflicts.size() == 3) {
@@ -264,6 +304,81 @@ static void test_mod_store_and_dir_check() {
     CHECK(!apmod::set_mod_enabled(tmp.path, "ModC", false).ok);
     CHECK(!apmod::set_mod_enabled(tmp.path, "DISABLED_ModC", true).ok);
     CHECK(!apmod::set_mod_enabled(tmp.path, "../outside", true).ok);
+}
+
+static void test_presets() {
+    TempDir tmp;
+    const auto data = tmp.path / "data";
+#ifdef _WIN32
+    CHECK(_putenv_s("APPDATA", data.string().c_str()) == 0);
+#else
+    CHECK(setenv("XDG_DATA_HOME", data.string().c_str(), 1) == 0);
+#endif
+    const auto mods = tmp.path / "Mods";
+    const std::string ini = "[TextureOverrideBody]\nhash = 1a2b3c4d\nmatch_first_index = 0\n";
+    write_text(mods / "Alpha" / "a.ini", ini);
+    write_text(mods / "disabledBeta" / "b.ini", ini);
+    auto empty = apmod::list_presets(mods);
+    CHECK(empty.ok && empty.value.empty());
+    CHECK(!fs::exists(data));
+    CHECK(!apmod::save_preset(mods, "../unsafe").ok);
+    CHECK(!apmod::save_preset(mods, "abc\nEND").ok);
+    CHECK(!apmod::save_preset(tmp.path, "nested data").ok);
+    CHECK(!apmod::undo_preset(mods).ok);
+    CHECK(apmod::save_preset(mods, "First look").ok);
+    CHECK(apmod::set_mod_enabled(mods, "disabledBeta", true).ok);
+    CHECK(apmod::save_preset(mods, "Both").ok);
+    CHECK(apmod::set_mod_enabled(mods, "Alpha", false).ok);
+    CHECK(apmod::save_preset(mods, "Second").ok);
+    CHECK(apmod::save_preset(mods, "Second").ok);
+    auto names = apmod::list_presets(mods / ".");
+    CHECK(names.ok && names.value == std::vector<std::string>({"Both", "First look", "Second"}));
+    CHECK(!apmod::apply_preset(mods, "Unknown").ok);
+    auto conflict = apmod::apply_preset(mods, "Both");
+    CHECK(!conflict.ok && conflict.error.find("1a2b3c4d") != std::string::npos);
+    CHECK(fs::exists(mods / "DISABLED_Alpha" / "a.ini"));
+
+    write_text(mods / "New" / "new.ini", ini);
+    CHECK(!apmod::apply_preset(mods, "First look", true).ok);
+    write_text(mods / "New" / "new.ini", "[TextureOverrideBody]\nhash=1a2b3c4d\nmatch_first_index=1\n");
+    auto plan = apmod::apply_preset(mods, "First look", true);
+    CHECK(plan.ok && plan.value.size() == 2);
+    if (plan.value.size() == 2) {
+        CHECK(plan.value[0].from == "Beta" && plan.value[0].to == "disabledBeta");
+        CHECK(plan.value[1].from == "DISABLED_Alpha" && plan.value[1].to == "Alpha");
+    }
+    CHECK(fs::exists(mods / "Beta" / "b.ini"));
+    CHECK(!apmod::undo_preset(mods).ok);
+    CHECK(apmod::apply_preset(mods, "First look").ok);
+    CHECK(fs::exists(mods / "New" / "new.ini"));
+    CHECK(fs::exists(mods / "Alpha" / "a.ini"));
+    CHECK(fs::exists(mods / "disabledBeta" / "b.ini"));
+    auto noop = apmod::apply_preset(mods, "First look");
+    CHECK(noop.ok && noop.value.empty());
+    CHECK(apmod::undo_preset(mods, true).ok);
+    CHECK(apmod::set_mod_enabled(mods, "Alpha", false).ok);
+    CHECK(!apmod::undo_preset(mods).ok);
+    CHECK(fs::exists(mods / "disabledBeta" / "b.ini"));
+    CHECK(apmod::set_mod_enabled(mods, "Alpha", true).ok);
+    CHECK(apmod::undo_preset(mods).ok);
+    CHECK(fs::exists(mods / "Beta" / "b.ini"));
+    CHECK(fs::exists(mods / "DISABLED_Alpha" / "a.ini"));
+    CHECK(!apmod::undo_preset(mods).ok);
+
+    write_text(mods / "Alpha", "not a directory");
+    CHECK(!apmod::apply_preset(mods, "First look").ok);
+    CHECK(fs::is_regular_file(mods / "Alpha"));
+    CHECK(fs::exists(mods / "Beta"));
+    fs::remove(mods / "Alpha");
+    fs::create_directory(mods / "Alpha");
+    CHECK(!apmod::save_preset(mods, "Ambiguous").ok);
+    CHECK(!apmod::apply_preset(mods, "First look").ok);
+    fs::remove(mods / "Alpha");
+    fs::rename(mods / "DISABLED_Alpha", tmp.path / "detached");
+    CHECK(!apmod::apply_preset(mods, "First look").ok);
+    CHECK(fs::exists(mods / "Beta"));
+    auto other = apmod::list_presets(tmp.path / "detached");
+    CHECK(other.ok && other.value.empty());
 }
 
 static void test_index_diagnostics_and_categorization() {
@@ -389,7 +504,7 @@ static void test_incremental_cache() {
     write_text(mods_tmp.path / "ModA" / "a.ini",
                "[Constants]\nglobal persist $coat = 1\n"
                "[KeyCoat]\nkey = K\ntype = toggle\n"
-               "[TextureOverrideBody]\nhash = aaaa1111\nmatch_first_index = 0\n"
+               "[TextureOverrideBody]\nhash = aaaa1111\nmatch_first_index = 0\nmatch_index_count=42\nif $active\nendif\n"
                "[ResourceBody]\nfilename = body.dds\n"
                "[resourcebody]\nfilename = body.dds\n");
     write_text(mods_tmp.path / "ModA" / "body.dds", "DDS");
@@ -418,7 +533,8 @@ static void test_incremental_cache() {
     CHECK(warm_a != nullptr && warm_a->inis.size() == 1);
     if (warm_a && warm_a->inis.size() == 1) {
         const auto& doc = warm_a->inis[0];
-        CHECK(doc.overrides.size() == 1 && doc.overrides[0].hash == "aaaa1111");
+        CHECK(doc.overrides.size() == 1 && doc.overrides[0].hash == "aaaa1111" &&
+              doc.overrides[0].index_count == "42" && !doc.overrides[0].static_match);
         CHECK(doc.resources.size() == 2);
         CHECK(doc.keybinds.size() == 1 && doc.keybinds[0].key == "K");
         CHECK(doc.constants.size() == 1 && doc.constants[0].name == "$coat" && doc.constants[0].is_persist);
@@ -459,6 +575,7 @@ static void test_incremental_cache() {
 }
 
 int main() {
+    test_player_log();
     test_ini_parser();
     test_ini_document_parser();
     test_hash_catalog();
@@ -466,6 +583,7 @@ int main() {
     test_mod_store_and_dir_check();
     test_index_diagnostics_and_categorization();
     test_incremental_cache();
+    test_presets();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " unit test check(s) failed.\n";
