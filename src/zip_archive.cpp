@@ -121,18 +121,24 @@ struct Huffman {
     std::array<unsigned, 16> count{}, first_code{}, first_symbol{};
     std::vector<unsigned> symbols;
 
-    void build(const std::vector<unsigned>& lengths) {
+    void build(const std::vector<unsigned>& lengths, bool allow_empty = false) {
         count.fill(0);
         symbols.clear();
         for (auto length : lengths) {
             if (length > 15) zip_error("invalid DEFLATE code length");
             ++count[length];
         }
-        if (count[0] == lengths.size()) zip_error("empty DEFLATE Huffman tree");
+        if (count[0] == lengths.size()) {
+            if (allow_empty) {
+                count[0] = 0;
+                return;
+            }
+            zip_error("empty DEFLATE Huffman tree");
+        }
         count[0] = 0;
         unsigned code = 0, index = 0;
         for (unsigned length = 1; length <= 15; ++length) {
-            if (code > (1u << length)) zip_error("oversubscribed DEFLATE Huffman tree");
+            if (count[length] > (1u << length) - code) zip_error("oversubscribed DEFLATE Huffman tree");
             first_code[length] = code;
             first_symbol[length] = index;
             index += count[length];
@@ -194,10 +200,9 @@ void dynamic_trees(BitReader& reader, Huffman& literals, Huffman& distances) {
         } else zip_error("invalid code-length symbol");
     }
     if (lengths[256] == 0) zip_error("missing DEFLATE end-of-block code");
-    lengths.resize(literal_count);
-    literals.build(lengths);
-    lengths.erase(lengths.begin(), lengths.begin() + static_cast<std::ptrdiff_t>(literal_count));
-    distances.build(lengths);
+    const auto split = lengths.begin() + static_cast<std::ptrdiff_t>(literal_count);
+    literals.build({lengths.begin(), split});
+    distances.build({split, lengths.end()}, true);
 }
 
 Bytes inflate(const Bytes& input, std::uint32_t expected_size) {
@@ -218,6 +223,7 @@ Bytes inflate(const Bytes& input, std::uint32_t expected_size) {
         final = reader.read(1) != 0;
         const unsigned type = reader.read(2);
         if (type == 0) {
+            reader.align();
             const auto count = reader.read(16);
             if ((count ^ reader.read(16)) != 0xffffu) zip_error("invalid stored block length");
             const auto* data = reader.contiguous(count);
@@ -368,6 +374,7 @@ void extract_entries(const Bytes& bytes, const std::vector<Entry>& entries, cons
             if (entry.compressed > bytes.size() - data) zip_error("truncated entry data");
             auto local_name = std::string(reinterpret_cast<const char*>(bytes.data() + entry.local_offset + 30),
                                           name_length);
+            std::replace(local_name.begin(), local_name.end(), '\\', '/');
             if (entry.directory && !local_name.empty() && local_name.back() == '/') local_name.pop_back();
             if (local_name != entry.name) zip_error("local and central filenames differ");
             Bytes plain;

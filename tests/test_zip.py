@@ -50,6 +50,27 @@ def main():
         assert run(exe, library, metadata).returncode == 0
         assert (library / "DISABLED_Metadata Mod/mod.ini").is_file()
 
+        # Cover dynamic Huffman blocks (>4 KiB text), DEFLATE stored blocks (incompressible data),
+        # and Windows-style backslash paths.
+        large_ini = INI + b"".join(
+            f"; comment line {i:03d} abcdefghijklmnopqrstuvwxyz {i * 37}\n".encode() for i in range(200)
+        )
+        state = 0x12345678
+        incompressible = bytearray()
+        for _ in range(4096):
+            state = (1103515245 * state + 12345) & 0x7fffffff
+            incompressible.append((state >> 16) & 0xff)
+        complex_zip = root / "complex.zip"
+        write_zip(
+            complex_zip,
+            [(r"ComplexMod\mod.ini", large_ini), (r"ComplexMod\mesh\body.buf", bytes(incompressible))],
+            zipfile.ZIP_DEFLATED,
+        )
+        result = run(exe, library, complex_zip)
+        assert result.returncode == 0, result.stderr
+        assert (library / "DISABLED_ComplexMod/mod.ini").read_bytes() == large_ini
+        assert (library / "DISABLED_ComplexMod/mesh/body.buf").read_bytes() == bytes(incompressible)
+
         bad = root / "bad.zip"
         write_zip(bad, [("../escape.ini", INI), ("mesh/body.buf", BODY)])
         assert run(exe, library, bad).returncode == 1
