@@ -35,6 +35,23 @@ jobs:
       - name: Run unit tests
         run: ctest --test-dir build -C Release --output-on-failure
 
+      - name: Report failed test log
+        if: failure()
+        shell: pwsh
+        run: |
+          $log = "build/Testing/Temporary/LastTest.log"
+          if (Test-Path $log) {
+            Get-Content $log -Tail 200 | ForEach-Object { Write-Output ("::error::" + $_) }
+          }
+
+      - name: Upload failed test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-log-${{ runner.os }}
+          path: build/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore
+
       - name: Run CLI tests (Linux)
         if: runner.os == 'Linux'
         run: bash tests/test_cli.sh ./build/apmod

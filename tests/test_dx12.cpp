@@ -187,6 +187,10 @@ static void test_character_switch() {
     if (reused[0] != poses[2] || reused[2] != poses[2] || mixed.skin_stats().reused != 2 ||
         mixed.skin_stats().dispatches != 2 || mixed.capture_switch() != frames)
         throw std::runtime_error("cached skin or bind pose was lost");
+    const auto tilted = mixed.capture_switch({}, {0, 1, 0}, 0.45f, 1.35f);
+    if (tilted[0] == frames[0] || tilted[1] == frames[1] || tilted[2] != tilted[0])
+        throw std::runtime_error("camera pitch or zoom did not affect the rendered frame");
+    if (mixed.capture_switch() != frames) throw std::runtime_error("camera reset changed the baseline image");
     std::cout << "WARP indexed mesh, DDS and skinned pose switch passed\n";
 }
 

@@ -30,7 +30,7 @@ public:
     std::size_t size() const { return slots_.size(); }
     bool rigged(std::size_t slot) const { return !slots_.at(slot).bones.empty(); }
     void draw(ID3D12GraphicsCommandList* list, std::size_t slot, float yaw_radians, float aspect,
-              float pose, std::size_t page);
+               float pose, std::size_t page, float pitch_radians = 0, float zoom = 1);
     D3D12_VERTEX_BUFFER_VIEW pose_vertices(ID3D12GraphicsCommandList* list, std::size_t slot,
                                            float pose, std::size_t page);
     const SkinStats& stats() const { return stats_; }

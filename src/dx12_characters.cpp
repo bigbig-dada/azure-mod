@@ -13,7 +13,9 @@ using dx12::ComPtr;
 using dx12::Resource;
 
 constexpr char shader[] = R"(
-    cbuffer View : register(b0) { float2 rotation; float2 scale; float srgb; };
+    cbuffer View : register(b0) {
+        float2 rotation; float2 tilt; float zoom; float2 scale; float srgb;
+    };
     Texture2D<float4> atlas : register(t0);
     SamplerState atlasSampler : register(s0);
 
@@ -28,11 +30,16 @@ constexpr char shader[] = R"(
                       rotation.x * v.z - rotation.y * v.x);
     }
 
+    float3 rotateX(float3 v) {
+        return float3(v.x, tilt.x * v.y + tilt.y * v.z,
+                      tilt.x * v.z - tilt.y * v.y);
+    }
+
     Surface vs(float3 position : POSITION, float3 normal : NORMAL, float2 uv : TEXCOORD0) {
-        float3 p = rotateY(position);
+        float3 p = rotateX(rotateY(position));
         Surface result;
-        result.position = float4(p.xy * scale, 0.5 - 0.5 * p.z, 1.0);
-        result.normal = rotateY(normal);
+        result.position = float4(p.xy * scale * zoom, 0.5 - 0.5 * p.z, 1.0);
+        result.normal = rotateX(rotateY(normal));
         result.uv = uv;
         return result;
     }
@@ -56,7 +63,7 @@ ComPtr<ID3D12RootSignature> character_root(ID3D12Device* device) {
     D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
     D3D12_ROOT_PARAMETER params[2]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[0].Constants = {0, 0, 5};
+    params[0].Constants = {0, 0, 9};
     params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[1].DescriptorTable = {1, &range};
@@ -262,19 +269,21 @@ D3D12_VERTEX_BUFFER_VIEW Dx12Characters::pose_vertices(ID3D12GraphicsCommandList
 }
 
 void Dx12Characters::draw(ID3D12GraphicsCommandList* list, std::size_t slot, float yaw_radians, float aspect,
-                          float pose, std::size_t page) {
-    if (!std::isfinite(yaw_radians) || !std::isfinite(aspect) || aspect <= 0)
+                           float pose, std::size_t page, float pitch_radians, float zoom) {
+    if (!std::isfinite(yaw_radians) || !std::isfinite(pitch_radians) ||
+        !std::isfinite(aspect) || aspect <= 0 || !std::isfinite(zoom) || zoom <= 0)
         throw std::runtime_error("invalid character draw parameters");
     const auto vertices = pose_vertices(list, slot, pose, page);
     const auto& model = slots_[slot];
     // Fit the unit square to the shorter viewport dimension, including portrait views.
     const float view[] = {std::cos(yaw_radians), std::sin(yaw_radians),
+                          std::cos(pitch_radians), std::sin(pitch_radians), zoom,
                           aspect > 1.0f ? 1.0f / aspect : 1.0f, aspect < 1.0f ? aspect : 1.0f,
                           model.srgb ? 1.0f : 0.0f};
     list->SetPipelineState(pipeline_.Get());
     list->SetGraphicsRootSignature(root_.Get());
     list->SetDescriptorHeaps(1, heap_.GetAddressOf());
-    list->SetGraphicsRoot32BitConstants(0, 5, view, 0);
+    list->SetGraphicsRoot32BitConstants(0, 9, view, 0);
     list->SetGraphicsRootDescriptorTable(1, model.srv);
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     list->IASetVertexBuffers(0, 1, &vertices);

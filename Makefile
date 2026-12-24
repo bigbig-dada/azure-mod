@@ -5,7 +5,7 @@ CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -Wpedantic -Iinclude
 BUILD_DIR := build
 OBJ_DIR := $(BUILD_DIR)/obj
 
-CORE_SRCS := src/ini_parser.cpp src/mod_store.cpp src/mod_packages.cpp src/conflict_checker.cpp src/hash_catalog.cpp \
+CORE_SRCS := src/ini_parser.cpp src/mod_store.cpp src/zip_archive.cpp src/mod_packages.cpp src/conflict_checker.cpp src/hash_catalog.cpp \
              src/mod_files.cpp src/mod_index.cpp src/presets.cpp src/dds.cpp src/resident.cpp src/character.cpp \
              src/draw_matcher.cpp src/player_log.cpp src/integrity.cpp src/snapshot_io.cpp
 LDLIBS := -lcrypto

@@ -5,6 +5,7 @@
 #include "apmod/mod_store.hpp"
 #include "apmod/player_log.hpp"
 #include "apmod/presets.hpp"
+#include "apmod/zip_archive.hpp"
 #include "bench.hpp"
 #ifdef _WIN32
 #include "preview.hpp"
@@ -29,6 +30,7 @@ void print_usage(const char* prog) {
               << "  " << prog << " <mods_dir> bench <mod_a> <mod_b> [--iterations <n>] [--budget-mib <n>] [--draw <hash> <first_index> <index_count>]... [--dx12 [--warp]]\n"
               << "  " << prog << " <mods_dir> preview <mod_a> <mod_b> [--warp] [--gpu-budget-mib <n>] [--bench-skin | [--pose <-1..1>] [--capture <new_dir> [--draw <hash> <first_index> <index_count> (twice)]]]  (Windows DX12)\n"
               << "  " << prog << " <mods_dir> install <source_dir> [--dry-run]\n"
+              << "  " << prog << " <mods_dir> install-zip <archive.zip>\n"
               << "  " << prog << " <mods_dir> uninstall <mod_name> [--dry-run]\n"
               << "  " << prog << " <mods_dir> trash\n"
               << "  " << prog << " <mods_dir> restore <mod_name> [--dry-run]\n"
@@ -232,6 +234,20 @@ int main(int argc, char* argv[]) {
         }
         for (const auto& name : removed.value) std::cout << name << "\n";
         std::cout << "Total: " << removed.value.size() << " removed mod(s).\n";
+        return 0;
+    }
+
+    if (cmd == "install-zip") {
+        if (argc != 4 || !argv[3][0] || std::string(argv[3]).find("--") == 0) {
+            print_usage(argv[0]);
+            return 2;
+        }
+        auto installed = apmod::install_mod_zip(mods_dir, fs::u8path(argv[3]));
+        if (!installed.ok) {
+            std::cerr << "Error: " << installed.error << "\n";
+            return 1;
+        }
+        std::cout << "Installed disabled: DISABLED_" << installed.value << "\n";
         return 0;
     }
 

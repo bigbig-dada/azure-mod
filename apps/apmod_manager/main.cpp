@@ -3,6 +3,7 @@
 #include "preview_window.hpp"
 #include "apmod/mod_index.hpp"
 #include "apmod/mod_store.hpp"
+#include "apmod/zip_archive.hpp"
 
 #include <windows.h>
 #include <commctrl.h>
@@ -41,11 +42,20 @@ Scan scan(const fs::path& root, const fs::path& catalog, Control action,
     Scan result;
     result.focus = selected.name;
     apmod::Status status{true, {}};
-    if (action == Install || action == Trash) {
+    if (action == Install || action == ImportZip || action == Trash) {
         const auto name = apmod::strip_disabled_prefix(source.filename().u8string());
-        status = action == Install ? apmod::install_mod(root, source) : apmod::restore_mod(root, source.u8string());
-        result.focus = "DISABLED_" + name;
-        result.message = (action == Install ? L"已导入并保持禁用：" : L"已恢复并保持禁用：") + wide(name);
+        if (action == ImportZip) {
+            auto installed = apmod::install_mod_zip(root, source);
+            status = installed.ok ? apmod::Status{true, "Installed ZIP: " + installed.value}
+                                  : apmod::Status{false, installed.error};
+            result.focus = installed.ok ? "DISABLED_" + installed.value : selected.name;
+            result.message = installed.ok ? L"已从 ZIP 导入并保持禁用：" + wide(installed.value)
+                                          : L"ZIP 导入未执行：" + wide(installed.error);
+        } else {
+            status = action == Install ? apmod::install_mod(root, source) : apmod::restore_mod(root, source.u8string());
+            result.focus = "DISABLED_" + name;
+            result.message = (action == Install ? L"已导入并保持禁用：" : L"已恢复并保持禁用：") + wide(name);
+        }
     } else if (action == MoveToTrash || action == Toggle) {
         // A vanished directory must not fall back to another mod with the same display name.
         std::error_code ec;
@@ -360,7 +370,7 @@ struct Window {
         const bool previewing = action == Preview || action == Compare;
         if ((action == Toggle || action == MoveToTrash || previewing) && !mod) return;
         const auto info = action != Browse && mod ? mod->info : apmod::ModInfo{};
-        if (action == Browse || action == Install || action == Trash) {
+        if (action == Browse || action == Install || action == ImportZip || action == Trash) {
             rebuilding = true;
             text(Search, L"");
             SendMessageW(get(Filter), CB_SETCURSEL, 0, 0);
@@ -382,7 +392,8 @@ struct Window {
             });
             return;
         }
-        status(action == Install ? L"正在复制并检查外观…" : L"正在检查外观库…");
+        status(action == ImportZip ? L"正在解压并检查 ZIP…" :
+               action == Install ? L"正在复制并检查外观…" : L"正在检查外观库…");
         worker = std::thread([this, action, source, info] {
             try {
                 pending = scan(root, catalog, action, source, info);
@@ -393,6 +404,34 @@ struct Window {
             }
             PostMessageW(hwnd, finished, 0, 0);
         });
+    }
+
+    void dropped(HDROP drop) {
+        if (closing || busy()) return;
+        if (root.empty() || !current.index.ok) {
+            status(L"请先打开一个 Mod 库，再拖入外观目录或 ZIP 包。", true);
+            return;
+        }
+        if (DragQueryFileW(drop, 0xffffffff, nullptr, 0) != 1) {
+            status(L"一次请只拖入一个外观目录或一个 ZIP 包。", true);
+            return;
+        }
+        wchar_t buffer[32768]{};
+        constexpr UINT capacity = static_cast<UINT>(sizeof(buffer) / sizeof(buffer[0]));
+        const auto length = DragQueryFileW(drop, 0, buffer, capacity);
+        if (!length || length >= capacity) {
+            status(L"无法读取拖入的路径。", true);
+            return;
+        }
+        const fs::path path(buffer);
+        const bool zip = _wcsicmp(path.extension().c_str(), L".zip") == 0;
+        const auto question = zip ? L"将解压此 ZIP，校验后复制到外观库：\n\n" :
+                                   L"将复制此已解压外观目录到 Mod 库：\n\n";
+        const auto message = question + path.wstring() + L"\n\n目标库：\n" + root.wstring() +
+                             L"\n\n导入后保持禁用，源文件不变。";
+        if (MessageBoxW(hwnd, message.c_str(), zip ? L"确认导入 ZIP" : L"确认导入外观",
+                        MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDOK)
+            start(zip ? ImportZip : Install, path);
     }
 
     void command(Control id, WORD event) {
@@ -484,6 +523,11 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
     case WM_CREATE:
         app->hwnd = hwnd;
         app->create();
+        DragAcceptFiles(hwnd, TRUE);
+        return 0;
+    case WM_DROPFILES:
+        app->dropped(reinterpret_cast<HDROP>(wparam));
+        DragFinish(reinterpret_cast<HDROP>(wparam));
         return 0;
     case WM_GETMINMAXINFO:
         reinterpret_cast<MINMAXINFO*>(lparam)->ptMinTrackSize = {app->px(870), app->px(490)};
@@ -543,6 +587,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         app->close();
         return 0;
     case WM_DESTROY:
+        DragAcceptFiles(hwnd, FALSE);
         PostQuitMessage(0);
         return 0;
     }

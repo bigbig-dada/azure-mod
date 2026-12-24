@@ -7,6 +7,17 @@
 #include <stdexcept>
 
 namespace apmod {
+namespace {
+
+std::wstring utf8(const std::string& text) {
+    const auto size = static_cast<int>(text.size());
+    const int count = MultiByteToWideChar(CP_UTF8, 0, text.data(), size, nullptr, 0);
+    std::wstring result(count, L'\0');
+    if (count) MultiByteToWideChar(CP_UTF8, 0, text.data(), size, result.data(), count);
+    return result;
+}
+
+} // namespace
 
 LRESULT CALLBACK PreviewWindow::window_proc(HWND window, UINT msg, WPARAM key, LPARAM param) {
     if (msg == WM_NCCREATE) {
@@ -25,6 +36,7 @@ LRESULT CALLBACK PreviewWindow::window_proc(HWND window, UINT msg, WPARAM key, L
         return 0;
     case WM_LBUTTONDOWN:
         input->drag_x = GET_X_LPARAM(param);
+        input->drag_y = GET_Y_LPARAM(param);
         SetCapture(window);
         return 0;
     case WM_LBUTTONUP:
@@ -33,11 +45,21 @@ LRESULT CALLBACK PreviewWindow::window_proc(HWND window, UINT msg, WPARAM key, L
     case WM_MOUSEMOVE:
         if (GetCapture() == window) {
             const int x = GET_X_LPARAM(param);
+            const int y = GET_Y_LPARAM(param);
             input->yaw += static_cast<float>(x - input->drag_x) * 0.01f;
+            input->pitch = std::clamp(input->pitch + static_cast<float>(y - input->drag_y) * 0.01f,
+                                      -1.2f, 1.2f);
             input->drag_x = x;
+            input->drag_y = y;
             input->dirty = true;
         }
         return 0;
+    case WM_MOUSEWHEEL: {
+        const auto delta = static_cast<int>(GET_WHEEL_DELTA_WPARAM(key));
+        input->zoom = std::clamp(input->zoom * std::exp(static_cast<float>(delta) / 1200.0f), 0.35f, 3.0f);
+        input->dirty = true;
+        return 0;
+    }
     case WM_KEYDOWN:
         switch (key) {
         case VK_ESCAPE: input->close = true; return 0;
@@ -56,7 +78,9 @@ LRESULT CALLBACK PreviewWindow::window_proc(HWND window, UINT msg, WPARAM key, L
             break;
         case VK_LEFT: input->yaw -= 0.15f; break;
         case VK_RIGHT: input->yaw += 0.15f; break;
-        case 'R': input->yaw = 0; break;
+        case VK_UP: input->pitch = std::clamp(input->pitch - 0.12f, -1.2f, 1.2f); break;
+        case VK_DOWN: input->pitch = std::clamp(input->pitch + 0.12f, -1.2f, 1.2f); break;
+        case 'R': input->yaw = input->pitch = 0; input->zoom = 1; break;
         default: return DefWindowProcW(window, msg, key, param);
         }
         input->dirty = true;
@@ -89,7 +113,7 @@ std::wstring PreviewWindow::title(std::size_t index) const {
     if (names.size() == 2) text += index == 0 ? L"[1] " : L"[2] ";
     text += std::filesystem::u8path(strip_disabled_prefix(names[index])).wstring() + L"   |   ";
     if (names.size() == 2) text += L"1 / 2 / 空格 切换    ";
-    text += L"F5 重载    拖动旋转    R 复位";
+    text += L"F5 重载    拖动旋转/俯仰    滚轮缩放    R 复位";
     if (rigged[index]) text += L"    P 播放/暂停";
     return text + L"    Esc 退出";
 }
@@ -147,8 +171,8 @@ void PreviewWindow::interact(Dx12View& view, float initial_pose, bool play) {
                 notice = L"正在重载   |   ";
                 SetWindowTextW(hwnd, title(displayed).c_str());
             }
-        } catch (const std::exception&) {
-            notice = L"重载失败，保留原外观   |   ";
+        } catch (const std::exception& e) {
+            notice = L"重载失败（保留原外观）：" + utf8(e.what()) + L"   |   ";
             SetWindowTextW(hwnd, title(displayed).c_str());
         }
         reload = false;
@@ -162,7 +186,7 @@ void PreviewWindow::interact(Dx12View& view, float initial_pose, bool play) {
         advancing = animate;
         last = now;
         if (animate || (visible && dirty)) {
-            if (!view.present(slot, yaw, pose)) {
+            if (!view.present(slot, yaw, pose, pitch, zoom)) {
                 MsgWaitForMultipleObjects(0, nullptr, FALSE, 1, QS_ALLINPUT);
                 continue;
             }

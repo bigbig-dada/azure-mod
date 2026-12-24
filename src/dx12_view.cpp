@@ -114,7 +114,8 @@ void Dx12View::begin(Target& target) {
     check(list_->Reset(target.allocator.Get(), nullptr), "Reset command list");
 }
 
-void Dx12View::draw(const Target& target, std::size_t slot, float yaw, float pose, std::size_t page) {
+void Dx12View::draw(const Target& target, std::size_t slot, float yaw, float pose, std::size_t page,
+                    float pitch, float zoom) {
     const D3D12_VIEWPORT viewport{0, 0, size, size, 0, 1};
     const D3D12_RECT bounds{0, 0, size, size};
     const auto dsv = dsvs_->GetCPUDescriptorHandleForHeapStart();
@@ -124,7 +125,7 @@ void Dx12View::draw(const Target& target, std::size_t slot, float yaw, float pos
     list_->OMSetRenderTargets(1, &target.rtv, FALSE, &dsv);
     list_->ClearRenderTargetView(target.rtv, background, 0, nullptr);
     list_->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
-    characters_->draw(list_.Get(), slot, yaw, 1.0f, pose, page);
+    characters_->draw(list_.Get(), slot, yaw, 1.0f, pose, page, pitch, zoom);
 }
 
 void Dx12View::submit(Target& target) {
@@ -135,7 +136,7 @@ void Dx12View::submit(Target& target) {
     target.last_use = ++submitted_;
 }
 
-bool Dx12View::present(std::size_t slot, float yaw, float pose) {
+bool Dx12View::present(std::size_t slot, float yaw, float pose, float pitch, float zoom) {
     const auto page = swap_chain_->GetCurrentBackBufferIndex();
     auto& target = targets_[page];
     const auto completed = fence_->GetCompletedValue();
@@ -145,7 +146,7 @@ bool Dx12View::present(std::size_t slot, float yaw, float pose) {
     begin(target);
     dx12::transition(list_.Get(), target.color.Get(), D3D12_RESOURCE_STATE_PRESENT,
                      D3D12_RESOURCE_STATE_RENDER_TARGET);
-    draw(target, slot, yaw, pose, page);
+    draw(target, slot, yaw, pose, page, pitch, zoom);
     dx12::transition(list_.Get(), target.color.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
                      D3D12_RESOURCE_STATE_PRESENT);
     submit(target);
@@ -180,7 +181,8 @@ double Dx12View::benchmark_skin_ms() {
     return 1000.0 * static_cast<double>(ticks[1] - ticks[0]) / static_cast<double>(frequency);
 }
 
-Dx12View::Captures Dx12View::capture_switch(std::array<float, 3> poses, std::array<std::size_t, 3> slots) {
+Dx12View::Captures Dx12View::capture_switch(std::array<float, 3> poses, std::array<std::size_t, 3> slots,
+                                          float pitch, float zoom) {
     auto& target = targets_[0];
     const auto desc = target.color->GetDesc();
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
@@ -198,7 +200,7 @@ Dx12View::Captures Dx12View::capture_switch(std::array<float, 3> poses, std::arr
     dst.PlacedFootprint = layout;
     begin(target);
     for (std::size_t i = 0; i < frames.size(); ++i) {
-        draw(target, slots[i], 0, poses[i], i);
+        draw(target, slots[i], 0, poses[i], i, pitch, zoom);
         dx12::transition(list_.Get(), target.color.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
                          D3D12_RESOURCE_STATE_COPY_SOURCE);
         dst.PlacedFootprint.Offset = i * frame_bytes;

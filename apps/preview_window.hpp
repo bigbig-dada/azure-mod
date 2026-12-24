@@ -30,8 +30,10 @@ private:
     HWND hwnd = nullptr;
     std::size_t slot = 0;
     float yaw = 0;
+    float pitch = 0;
+    float zoom = 1;
     bool playing = true;
-    int drag_x = 0;
+    int drag_x = 0, drag_y = 0;
     bool dirty = true, close = false, reload = false;
     std::array<bool, 2> rigged{};
 };

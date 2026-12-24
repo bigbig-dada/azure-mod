@@ -9,6 +9,7 @@ add_library(apmod_core STATIC
     src/ini_parser.cpp
     src/player_log.cpp
     src/mod_store.cpp
+    src/zip_archive.cpp
     src/mod_packages.cpp
     src/conflict_checker.cpp
     src/hash_catalog.cpp
@@ -73,6 +74,11 @@ if(WIN32)
 endif()
 if(BUILD_TESTING)
     set(test_suites core dds resident character draw_matcher)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME cli_zip_import COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_zip.py $<TARGET_FILE:apmod>)
+    endif()
     if(WIN32)
         list(APPEND test_suites dx12 skinner)
         add_executable(test_launch tests/test_launch.cpp)
@@ -88,7 +94,6 @@ if(BUILD_TESTING)
         add_dependencies(test_manager apmod_manager test_launch)
         add_test(NAME manager_window COMMAND test_manager)
         list(APPEND apmod_targets test_manager)
-        find_package(Python3 QUIET COMPONENTS Interpreter)
         if(Python3_Interpreter_FOUND)
             add_test(NAME cli_preview COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_preview.py $<TARGET_FILE:apmod>)

@@ -35,8 +35,9 @@ public:
     bool reload_busy() const { return pending_.valid() || retired_; }
     bool start_reload(std::function<CharacterBatch()> load);
     bool poll_reload();
-    bool present(std::size_t slot, float yaw, float pose);
-    Captures capture_switch(std::array<float, 3> poses = {}, std::array<std::size_t, 3> slots = {0, 1, 0});
+    bool present(std::size_t slot, float yaw, float pose, float pitch = 0, float zoom = 1);
+    Captures capture_switch(std::array<float, 3> poses = {}, std::array<std::size_t, 3> slots = {0, 1, 0},
+                            float pitch = 0, float zoom = 1);
     static constexpr std::size_t skin_warmup = 4;
     static constexpr std::size_t skin_iterations = Dx12Characters::palette_count - skin_warmup;
     double benchmark_skin_ms();
@@ -65,7 +66,8 @@ private:
     std::future<std::unique_ptr<Dx12Characters>> pending_;
 
     void begin(Target& target);
-    void draw(const Target& target, std::size_t slot, float yaw, float pose, std::size_t page);
+    void draw(const Target& target, std::size_t slot, float yaw, float pose, std::size_t page,
+              float pitch = 0, float zoom = 1);
     void submit(Target& target);
 };
 
