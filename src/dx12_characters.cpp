@@ -37,10 +37,17 @@ constexpr char shader[] = R"(
     }
 
     Surface vs(float3 position : POSITION, float3 normal : NORMAL, float2 uv : TEXCOORD0) {
-        float3 p = rotateX(rotateY(position));
+        float3 p = rotateY(position);
+        float3 n = rotateY(normal);
+        [branch] if (tilt.y != 0) {
+            p = rotateX(p);
+            n = rotateX(n);
+        }
+        float2 screen = p.xy * scale;
+        [branch] if (zoom != 1) screen *= zoom;
         Surface result;
-        result.position = float4(p.xy * scale * zoom, 0.5 - 0.5 * p.z, 1.0);
-        result.normal = rotateX(rotateY(normal));
+        result.position = float4(screen, 0.5 - 0.5 * p.z, 1.0);
+        result.normal = n;
         result.uv = uv;
         return result;
     }

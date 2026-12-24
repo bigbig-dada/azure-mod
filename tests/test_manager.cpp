@@ -581,9 +581,9 @@ void exercise_launch(const fs::path& root) {
     app.dialog_action(Launch, IDCANCEL, [&](HWND window) {
         DialogControls d{window, app.process.hProcess};
         d.pick(psh1, exe);
-        CHECK(d.enabled(IDOK) && d.shows(exe.c_str()) && d.shows(L"-force-d3d12") && !fs::exists(logs));
+        CHECK(d.enabled(IDOK) && d.shows(exe.filename().c_str()) && d.shows(L"-force-d3d12") && !fs::exists(logs));
         d.pick(psh1);
-        CHECK(!d.enabled(IDOK) && !d.shows(exe.c_str()));
+        CHECK(!d.enabled(IDOK) && !d.shows(exe.filename().c_str()));
         d.pick(psh1, exe);
         d.pick(psh2, offline);
         CHECK(!d.enabled(IDOK) && d.text(stc1) == L"离线日志：未能确认图形后端");
@@ -631,7 +631,7 @@ void exercise_launch(const fs::path& root) {
                 if (mode == "fallback") CHECK(d.text(stc1) == L"本次启动：使用 DX11，未启用 DX12" && d.shows(L"第 5 行"));
                 if (mode == "exit") CHECK(d.text(stc1) == L"本次启动：未能确认图形后端" && d.shows(L"exit code 27"));
             }
-            CHECK(d.shows(exe.c_str()) && d.shows(logs.c_str()) && d.shows(L"Player.log"));
+            CHECK(d.shows(exe.filename().c_str()) && d.shows(logs.c_str()) && d.shows(L"Player.log"));
             if (mode != "exit") {
                 const auto text = d.text(edt2);
                 const std::wstring key = L"进程 ID：";

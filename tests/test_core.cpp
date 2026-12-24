@@ -665,7 +665,9 @@ static void test_preset_backup() {
     auto repair = apmod::restore_presets(src, backup, {true, true});
     auto damaged = file;
     damaged += ".damaged";
-    CHECK(repair.ok && repair.value.damaged_copy == damaged && !fs::exists(damaged));
+    CHECK(repair.ok && repair.value.damaged_copy.filename() == damaged.filename() &&
+          fs::equivalent(repair.value.damaged_copy.parent_path(), damaged.parent_path()) &&
+          !fs::exists(damaged));
     write_text(file, "edited");
     auto changed = apmod::restore_presets(src, backup, {true, false, &repair.value});
     CHECK(!changed.ok && changed.error.find("preview") != std::string::npos && !fs::exists(damaged));

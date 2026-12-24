@@ -138,7 +138,17 @@ int run_preview(int argc, char* argv[]) try {
         window->interact(view, pose, playing);
     } else {
         auto frames = view.capture_switch({pose, pose, pose}, slots);
-        if (frames[0] != frames[2]) throw std::runtime_error("A/B/A switch did not restore the first frame");
+        if (frames[0] != frames[2]) {
+            std::size_t different = 0, first = 0;
+            for (std::size_t i = 0; i < frames[0].size(); ++i) {
+                if (frames[0][i] != frames[2][i]) {
+                    if (!different) first = i;
+                    ++different;
+                }
+            }
+            throw std::runtime_error("A/B/A switch did not restore the first frame: different_pixels=" +
+                                     std::to_string(different) + " first_index=" + std::to_string(first));
+        }
         if (!fs::create_directory(output)) throw std::runtime_error("output directory already exists");
         write_bitmap(output / "01-A.bmp", frames[0]);
         write_bitmap(output / "02-B.bmp", frames[1]);
