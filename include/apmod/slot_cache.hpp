@@ -34,6 +34,8 @@ public:
         : states_(slots), budget_(budget_bytes) {
         if (!slots) throw std::invalid_argument("slot cache requires at least one slot");
     }
+    AsyncLruCache(const AsyncLruCache&) = delete;
+    AsyncLruCache& operator=(const AsyncLruCache&) = delete;
 
     void set_loader(Loader loader) {
         if (pending_.valid()) throw std::logic_error("cannot replace loader while warmup is pending");

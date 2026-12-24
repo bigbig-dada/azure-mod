@@ -71,7 +71,7 @@ ComPtr<ID3D12RootSignature> character_root(ID3D12Device* device) {
     D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
     D3D12_ROOT_PARAMETER params[2]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[0].Constants = {0, 0, 9};
+    params[0].Constants = {0, 0, 8};
     params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[1].DescriptorTable = {1, &range};
@@ -338,7 +338,7 @@ void Dx12Characters::draw(ID3D12GraphicsCommandList* list, std::size_t slot, flo
                               std::cos(pitch_radians), std::sin(pitch_radians), zoom,
                               aspect > 1.0f ? 1.0f / aspect : 1.0f, aspect < 1.0f ? aspect : 1.0f,
                               model.srgb ? 1.0f : 0.0f};
-        list->SetGraphicsRoot32BitConstants(0, 9, view, 0);
+        list->SetGraphicsRoot32BitConstants(0, static_cast<UINT>(std::size(view)), view, 0);
         list->SetGraphicsRootDescriptorTable(1, model.srv);
         list->IASetVertexBuffers(0, 1, &vertices);
         list->IASetIndexBuffer(&model.index_view);

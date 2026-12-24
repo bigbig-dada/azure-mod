@@ -472,7 +472,8 @@ Result<CharacterModel> prepare_character_parts(const ResidentSet& resources, std
                        ext == ".ib" ? &ib : ext == ".skin" ? &skin : nullptr;
         if (target) target->push_back(index);
     }
-    if (obj.size() <= 1 && vb.empty() && ib.empty() && skin.empty() && dds.size() <= 1)
+    if ((obj.size() <= 1 && vb.empty() && ib.empty() && skin.empty() && dds.size() <= 1) ||
+        (obj.empty() && vb.size() == 1 && ib.size() == 1 && skin.size() <= 1 && dds.size() == 1))
         return prepare_character(resources, slot);
     if (!obj.empty() && (!vb.empty() || !ib.empty() || !skin.empty()))
         return {false, {}, "cannot mix .obj with .vb, .ib or .skin"};

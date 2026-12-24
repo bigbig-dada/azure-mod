@@ -371,6 +371,15 @@ void test_multiple_parts() {
     set.mods[0].assets = {0, 1, 2, 3, 4, 5};
     result = prepare_character_parts(set, 0);
     CHECK(result.ok && result.value.parts.size() == 2 && !result.value.rigged());
+
+    // Single-part VB/IB meshes with differing stems must preserve single-part compatibility.
+    set.assets = {base.assets[0], base.assets[4], base.assets[5]};
+    set.assets[0].path = "verts.vb";
+    set.assets[1].path = "indices.ib";
+    set.assets[2].path = "diffuse.dds";
+    set.mods[0].assets = {0, 1, 2};
+    result = prepare_character_parts(set, 0);
+    CHECK(result.ok && result.value.parts.empty() && result.value.vertex_count() == 4);
 }
 
 } // namespace

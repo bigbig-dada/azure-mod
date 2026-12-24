@@ -54,7 +54,7 @@ struct CharacterModel {
     std::vector<SkinWeights> skin{};
     // Multi-part previews keep each submesh and its material texture together.
     // Single-part models use the fields above to preserve the original layout.
-    std::vector<CharacterPart> parts;
+    std::vector<CharacterPart> parts{};
 
     bool rigged() const {
         if (parts.empty()) return !bones.empty();
