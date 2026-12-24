@@ -39,6 +39,7 @@ public:
                                            float pose, std::size_t page);
     void pose_model(ID3D12GraphicsCommandList* list, std::size_t slot, float pose, std::size_t page);
     const SkinStats& stats() const { return stats_; }
+    void reset_stats() { stats_ = {}; }
 
 private:
     struct Buffers {

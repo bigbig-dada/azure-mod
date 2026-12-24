@@ -41,7 +41,8 @@ jobs:
         run: |
           $log = "build/build.log"
           if (Test-Path $log) {
-            Get-Content $log -Tail 200 | ForEach-Object { Write-Output ("::error::" + $_) }
+            Select-String -Path $log -Pattern 'error [A-Z]+\d+|fatal error|MSB\d+|: error' |
+              Select-Object -Last 50 | ForEach-Object { Write-Output ("::error::" + $_.Line) }
           }
 
       - name: Upload failed build log

@@ -130,7 +130,7 @@ int run_preview(int argc, char* argv[]) try {
     if (benchmark) {
         const auto ms = view.benchmark_skin_ms();
         std::cout << "GPU skin: warmup=" << Dx12View::skin_warmup << " dispatches="
-                  << view.skin_stats().dispatches - Dx12View::skin_warmup << " gpu_ms=" << ms
+                  << view.skin_stats().dispatches << " gpu_ms=" << ms
                   << " mean_us=" << ms * 1000 / Dx12View::skin_iterations << '\n';
         return 0;
     }

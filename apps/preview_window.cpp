@@ -2,6 +2,7 @@
 #include "apmod/mod_store.hpp"
 
 #include <windowsx.h>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <stdexcept>

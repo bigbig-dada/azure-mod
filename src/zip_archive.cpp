@@ -263,9 +263,11 @@ struct Entry {
 Bytes read_archive(const fs::path& path, const ZipLimits& limits) {
     std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in) zip_error("cannot open archive");
-    const auto end = in.tellg();
-    if (end < 22 || static_cast<std::uint64_t>(end) > limits.max_archive_bytes) zip_error("archive size out of range");
-    Bytes bytes(static_cast<std::size_t>(end));
+    const auto end_position = in.tellg();
+    if (end_position == std::streampos(-1)) zip_error("cannot determine archive size");
+    const auto size = static_cast<std::uint64_t>(static_cast<std::streamoff>(end_position));
+    if (size < 22 || size > limits.max_archive_bytes) zip_error("archive size out of range");
+    Bytes bytes(static_cast<std::size_t>(size));
     in.seekg(0);
     in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     if (!in) zip_error("cannot read archive");

@@ -163,6 +163,7 @@ double Dx12View::benchmark_skin_ms() {
     UINT64 ticks[2];
     auto results = dx12::buffer(device_.Get(), sizeof(ticks), D3D12_HEAP_TYPE_READBACK,
                                 D3D12_RESOURCE_STATE_COPY_DEST);
+    characters_->reset_stats();
     begin(targets_[0]);
     for (std::size_t i = 0; i < Dx12Characters::palette_count; ++i) {
         if (i == skin_warmup) list_->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
