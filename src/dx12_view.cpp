@@ -167,7 +167,7 @@ double Dx12View::benchmark_skin_ms() {
     for (std::size_t i = 0; i < Dx12Characters::palette_count; ++i) {
         if (i == skin_warmup) list_->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
         const auto pose = static_cast<float>(i + 1) / Dx12Characters::palette_count;
-        characters_->pose_vertices(list_.Get(), i % 2, pose, i);
+        characters_->pose_model(list_.Get(), i % characters_->size(), pose, i);
     }
     list_->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
     list_->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, results.Get(), 0);

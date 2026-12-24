@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <set>
 #include <string_view>
 #include <utility>
 
@@ -259,7 +260,8 @@ std::string read_obj(const Bytes& bytes, CharacterModel& model) {
     return model.indices.empty() ? "OBJ has no faces" : "";
 }
 
-bool has_area(const CharacterModel& model) {
+template <typename Mesh>
+bool has_area(const Mesh& model) {
     const auto& v = model.vertices;
     const auto& idx = model.indices;
     for (std::size_t i = 0; i < idx.size(); i += 3) {
@@ -268,7 +270,8 @@ bool has_area(const CharacterModel& model) {
     return false;
 }
 
-std::string fit_preview(CharacterModel& model) {
+template <typename Mesh>
+std::string fit_preview(Mesh& model) {
     constexpr auto degenerate = "no non-degenerate triangles in character mesh";
     // Rounding scaled positions to float can create or erase triangle area.
     if (!has_area(model)) return degenerate;
@@ -382,6 +385,157 @@ Result<CharacterModel> prepare_character(const ResidentSet& resources, std::size
     if (error.empty() && skin != missing) error = read_skin(resources.assets[skin].bytes, model);
     if (error.empty()) error = fit_preview(model);
     if (!error.empty()) return {false, {}, std::move(error)};
+    return {true, std::move(model), {}};
+} catch (const std::bad_alloc&) {
+    return {false, {}, "not enough memory to prepare character"};
+} catch (const std::filesystem::filesystem_error& e) {
+    return {false, {}, e.what()};
+}
+
+namespace {
+
+std::string validate_texture(const ResidentSet& resources, std::size_t index) {
+    if (index >= resources.assets.size()) return "resident asset index out of range";
+    const auto& texture = resources.assets[index];
+    if (!texture.dds || !texture.dds->width || !texture.dds->height ||
+        !texture.dds->dxgi_format || texture.dds->mips.empty())
+        return "missing or invalid DDS layout";
+    for (const auto& mip : texture.dds->mips) {
+        if (!mip.width || !mip.height || !mip.row_bytes || !mip.rows || mip.offset > texture.bytes.size() ||
+            mip.rows > (texture.bytes.size() - mip.offset) / mip.row_bytes)
+            return "invalid resident DDS mip data";
+    }
+    return {};
+}
+
+std::string fit_preview_parts(std::vector<CharacterPart>& parts) {
+    constexpr auto degenerate = "no non-degenerate triangles in character mesh";
+    if (parts.empty() || parts.size() > 64) return "invalid character part count";
+    std::size_t vertices = 0, indices = 0;
+    for (const auto& part : parts) {
+        if (!has_area(part)) return degenerate;
+        vertices += part.vertices.size();
+        indices += part.indices.size();
+    }
+    if (vertices > max_vertices || indices > max_indices) return "combined character mesh too large for preview";
+    Vec3 center{};
+    double extent = 0;
+    for (int axis = 0; axis < 3; ++axis) {
+        double low = parts.front().vertices.front().position[axis];
+        double high = low;
+        for (const auto& part : parts) {
+            for (const auto& vertex : part.vertices) {
+                low = std::min(low, double(vertex.position[axis]));
+                high = std::max(high, double(vertex.position[axis]));
+            }
+        }
+        center[axis] = (low + high) / 2;
+        if (axis == 1) extent = (high - low) / 2;
+    }
+    for (const auto& part : parts) {
+        for (const auto& vertex : part.vertices) {
+            const auto x = double(vertex.position[0]) - center[0];
+            const auto z = double(vertex.position[2]) - center[2];
+            extent = std::max(extent, std::sqrt(x*x + z*z));
+        }
+    }
+    if (!extent) return degenerate;
+    const auto scale = 0.86 / extent;
+    const auto fit = [&](float value, int axis) { return (double(value) - center[axis]) * scale; };
+    for (auto& part : parts) {
+        for (auto& bone : part.bones) {
+            for (int axis = 0; axis < 3; ++axis) {
+                const auto pivot = fit(bone.pivot[axis], axis);
+                if (!std::isfinite(pivot) || std::abs(pivot) > 1024) return "invalid .skin pivot";
+                bone.pivot[axis] = static_cast<float>(pivot);
+            }
+        }
+        for (auto& vertex : part.vertices) {
+            for (int axis = 0; axis < 3; ++axis)
+                vertex.position[axis] = static_cast<float>(fit(vertex.position[axis], axis));
+        }
+        if (!has_area(part)) return degenerate;
+    }
+    return {};
+}
+
+} // namespace
+
+Result<CharacterModel> prepare_character_parts(const ResidentSet& resources, std::size_t slot) try {
+    const auto* mod = resources.select(slot);
+    if (!mod) return {false, {}, "character slot out of range"};
+    std::vector<std::size_t> dds, obj, vb, ib, skin;
+    for (const auto index : mod->assets) {
+        if (index >= resources.assets.size()) return {false, {}, "resident asset index out of range"};
+        const auto ext = detail::to_lower_ascii(resources.assets[index].path.extension().u8string());
+        auto* target = ext == ".dds" ? &dds : ext == ".obj" ? &obj : ext == ".vb" ? &vb :
+                       ext == ".ib" ? &ib : ext == ".skin" ? &skin : nullptr;
+        if (target) target->push_back(index);
+    }
+    if (obj.size() <= 1 && vb.empty() && ib.empty() && skin.empty() && dds.size() <= 1)
+        return prepare_character(resources, slot);
+    if (!obj.empty() && (!vb.empty() || !ib.empty() || !skin.empty()))
+        return {false, {}, "cannot mix .obj with .vb, .ib or .skin"};
+    if (!vb.empty() && vb.size() != ib.size())
+        return {false, {}, "multi-part VB/IB meshes must have matching pairs"};
+    if (dds.empty()) return {false, {}, "missing DDS texture"};
+    if (vb.empty() && obj.empty()) return {false, {}, "missing .obj or .vb + .ib mesh"};
+
+    const auto& meshes = vb.empty() ? obj : vb;
+    if (meshes.empty() || meshes.size() > 64) return {false, {}, "invalid character part count"};
+    std::set<std::string> stems;
+    std::vector<std::string> names;
+    for (const auto index : meshes) {
+        auto name = detail::to_lower_ascii(resources.assets[index].path.stem().u8string());
+        if (name.empty() || !stems.insert(name).second) return {false, {}, "duplicate or empty mesh part name"};
+        names.push_back(std::move(name));
+    }
+    if (dds.size() != 1 && dds.size() != meshes.size())
+        return {false, {}, "multi-part textures must be shared or match every mesh stem"};
+    std::set<std::size_t> used_textures;
+    std::set<std::size_t> used_skins;
+    std::vector<CharacterPart> parts;
+    for (std::size_t i = 0; i < meshes.size(); ++i) {
+        std::size_t texture = dds.front();
+        if (dds.size() > 1) {
+            const auto match = std::find_if(dds.begin(), dds.end(), [&](std::size_t index) {
+                return detail::to_lower_ascii(resources.assets[index].path.stem().u8string()) == names[i];
+            });
+            if (match == dds.end()) return {false, {}, "missing texture for mesh part: " + names[i]};
+            texture = *match;
+        }
+        used_textures.insert(texture);
+        auto error = validate_texture(resources, texture);
+        if (!error.empty()) return {false, {}, error};
+        CharacterModel raw;
+        raw.texture = texture;
+        if (!obj.empty()) {
+            error = read_obj(resources.assets[meshes[i]].bytes, raw);
+        } else {
+            const auto stem = names[i];
+            const auto indices = std::find_if(ib.begin(), ib.end(), [&](std::size_t index) {
+                return detail::to_lower_ascii(resources.assets[index].path.stem().u8string()) == stem;
+            });
+            if (indices == ib.end()) return {false, {}, "missing .ib for mesh part: " + stem};
+            error = read_buffers(resources.assets[meshes[i]].bytes, resources.assets[*indices].bytes, raw);
+            const auto weights = std::find_if(skin.begin(), skin.end(), [&](std::size_t index) {
+                return detail::to_lower_ascii(resources.assets[index].path.stem().u8string()) == stem;
+            });
+            if (error.empty() && weights != skin.end()) {
+                used_skins.insert(*weights);
+                error = read_skin(resources.assets[*weights].bytes, raw);
+            }
+        }
+        if (!error.empty()) return {false, {}, names[i] + ": " + error};
+        parts.push_back({std::move(raw.vertices), std::move(raw.indices), texture,
+                         std::move(raw.bones), std::move(raw.skin)});
+    }
+    if (used_textures.size() != dds.size()) return {false, {}, "unmatched texture in multi-part character"};
+    if (used_skins.size() != skin.size()) return {false, {}, "unmatched skin in multi-part character"};
+    auto error = fit_preview_parts(parts);
+    if (!error.empty()) return {false, {}, std::move(error)};
+    CharacterModel model;
+    model.parts = std::move(parts);
     return {true, std::move(model), {}};
 } catch (const std::bad_alloc&) {
     return {false, {}, "not enough memory to prepare character"};

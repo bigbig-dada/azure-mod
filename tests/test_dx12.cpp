@@ -144,6 +144,28 @@ static void test_character_switch() {
     apmod::Dx12View mixed(nullptr, true, resources, models);
     if (view.rigged(0) || !mixed.rigged(0) || mixed.rigged(1))
         throw std::runtime_error("unexpected rigged state on static/mixed view");
+
+    auto team_models = models;
+    team_models.resize(4);
+    team_models[2] = models[0];
+    team_models[3] = models[1];
+    apmod::Dx12View team(nullptr, true, resources, team_models);
+    const auto team_frames = team.capture_switch({}, {0, 1, 2});
+    if (team.memory().default_bytes <= fixed.default_bytes || team_frames[0] == team_frames[1] ||
+        team_frames[2] != team_frames[0])
+        throw std::runtime_error("four-slot preview did not preserve independent slot resources");
+
+    apmod::CharacterModel multi;
+    multi.parts = {
+        {models[0].vertices, models[0].indices, 0, models[0].bones, models[0].skin},
+        {models[1].vertices, models[1].indices, 1, models[1].bones, models[1].skin}
+    };
+    apmod::Dx12View multipart(nullptr, true, resources, {multi});
+    const auto multipart_frames = multipart.capture_switch({}, {0, 0, 0});
+    const auto single_part_frame = mixed.capture_switch({}, {0, 0, 0});
+    if (multipart.part_count(0) != 2 || multipart_frames[0] != multipart_frames[2] ||
+        multipart_frames[0] == single_part_frame[0])
+        throw std::runtime_error("multi-part character did not draw every submesh");
     resources.assets[1].bytes.pop_back();
     try {
         apmod::Dx12View truncated(nullptr, true, resources, models, 0);
@@ -159,6 +181,7 @@ static void test_character_switch() {
         mixed.memory().staging_bytes != fixed.staging_bytes || mixed.memory().palette_bytes != fixed.staging_bytes ||
         mixed.memory().resident_bytes() != single.memory().resident_bytes() + 3 * fixed.staging_bytes)
         throw std::runtime_error("GPU budget missed skinned vertices, weights, palettes or a model slot");
+
     resources = {};
     models = {};
     const auto frames = view.capture_switch();

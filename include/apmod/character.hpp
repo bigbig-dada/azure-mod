@@ -3,6 +3,7 @@
 #include "apmod/resident.hpp"
 
 #include <array>
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -37,7 +38,7 @@ using BonePalette = std::array<BoneMatrix, max_bones>;
 // Writes one matrix per bone in parent-first order.
 void build_palette(const std::vector<Bone>& bones, float pose, BonePalette& out) noexcept;
 
-struct CharacterModel {
+struct CharacterPart {
     std::vector<MeshVertex> vertices;
     std::vector<std::uint32_t> indices;
     std::size_t texture = 0; // Absolute index in ResidentSet::assets.
@@ -45,6 +46,35 @@ struct CharacterModel {
     std::vector<SkinWeights> skin{};
 };
 
+struct CharacterModel {
+    std::vector<MeshVertex> vertices;
+    std::vector<std::uint32_t> indices;
+    std::size_t texture = 0; // Absolute index in ResidentSet::assets.
+    std::vector<Bone> bones{};
+    std::vector<SkinWeights> skin{};
+    // Multi-part previews keep each submesh and its material texture together.
+    // Single-part models use the fields above to preserve the original layout.
+    std::vector<CharacterPart> parts;
+
+    bool rigged() const {
+        if (parts.empty()) return !bones.empty();
+        return std::any_of(parts.begin(), parts.end(), [](const auto& part) { return !part.bones.empty(); });
+    }
+    std::size_t vertex_count() const {
+        if (parts.empty()) return vertices.size();
+        std::size_t count = 0;
+        for (const auto& part : parts) count += part.vertices.size();
+        return count;
+    }
+    std::size_t index_count() const {
+        if (parts.empty()) return indices.size();
+        std::size_t count = 0;
+        for (const auto& part : parts) count += part.indices.size();
+        return count;
+    }
+};
+
 Result<CharacterModel> prepare_character(const ResidentSet& resources, std::size_t slot);
+Result<CharacterModel> prepare_character_parts(const ResidentSet& resources, std::size_t slot);
 
 } // namespace apmod

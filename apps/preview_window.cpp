@@ -65,10 +65,17 @@ LRESULT CALLBACK PreviewWindow::window_proc(HWND window, UINT msg, WPARAM key, L
         case VK_ESCAPE: input->close = true; return 0;
         case '1': input->slot = 0; break;
         case '2':
-            if (input->names.size() == 2) input->slot = 1;
+            if (input->names.size() >= 2) input->slot = 1;
+            break;
+        case '3':
+            if (input->names.size() >= 3) input->slot = 2;
+            break;
+        case '4':
+            if (input->names.size() >= 4) input->slot = 3;
             break;
         case VK_SPACE:
-            if (!(param & (1L << 30)) && input->names.size() == 2) input->slot ^= 1;
+            if (!(param & (1L << 30)) && input->names.size() > 1)
+                input->slot = (input->slot + 1) % input->names.size();
             break;
         case VK_F5:
             if (!(param & (1L << 30))) input->reload = true;
@@ -101,7 +108,7 @@ CharacterBatch load_preview(const std::filesystem::path& library, const std::vec
     CharacterBatch batch{std::move(loaded.value), {}};
     for (std::size_t i = 0; i < names.size(); ++i) {
         if (batch.resources.mods[i].name != names[i]) throw std::runtime_error("mod directory changed: " + names[i]);
-        auto model = prepare_character(batch.resources, i);
+        auto model = prepare_character_parts(batch.resources, i);
         if (!model.ok) throw std::runtime_error(names[i] + ": " + model.error);
         batch.models.push_back(std::move(model.value));
     }
@@ -110,9 +117,9 @@ CharacterBatch load_preview(const std::filesystem::path& library, const std::vec
 
 std::wstring PreviewWindow::title(std::size_t index) const {
     auto text = notice + (warp ? L"apmod WARP   |   " : L"apmod   |   ");
-    if (names.size() == 2) text += index == 0 ? L"[1] " : L"[2] ";
+    if (names.size() > 1) text += L"[" + std::to_wstring(index + 1) + L"] ";
     text += std::filesystem::u8path(strip_disabled_prefix(names[index])).wstring() + L"   |   ";
-    if (names.size() == 2) text += L"1 / 2 / 空格 切换    ";
+    if (names.size() > 1) text += L"1–" + std::to_wstring(names.size()) + L" / 空格 切换    ";
     text += L"F5 重载    拖动旋转/俯仰    滚轮缩放    R 复位";
     if (rigged[index]) text += L"    P 播放/暂停";
     return text + L"    Esc 退出";
@@ -124,7 +131,7 @@ PreviewWindow::PreviewWindow(const std::filesystem::path& path, const ResidentSe
     if (models.empty() || models.size() > rigged.size() || models.size() != resources.mods.size())
         throw std::runtime_error("invalid preview selection");
     for (std::size_t i = 0; i < models.size(); ++i) {
-        rigged[i] = !models[i].bones.empty();
+        rigged[i] = models[i].rigged();
         names.push_back(resources.mods[i].name);
     }
     WNDCLASSW wc{};

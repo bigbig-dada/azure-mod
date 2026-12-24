@@ -7,6 +7,7 @@
 #include <limits>
 
 using apmod::prepare_character;
+using apmod::prepare_character_parts;
 using apmod::ResidentSet;
 
 namespace {
@@ -326,6 +327,52 @@ void test_obj() {
         expect_error(load(quad + "f " + ref + " 2/2 3/3"), "position index");
 }
 
+void test_multiple_parts() {
+    const std::string body = quad + "f 1/1 2/2 3/3 4/4\n";
+    const std::string head = "v 13 0 7\nv 17 0 7\nv 17 8 7\nv 13 8 7\n"
+                             "vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\n"
+                             "f 1/1 2/2 3/3 4/4\n";
+    ResidentSet set;
+    set.assets = {{"body.obj", {body.begin(), body.end()}, {}},
+                  {"head.obj", {head.begin(), head.end()}, {}},
+                  texture("body.dds"), texture("head.dds")};
+    set.mods = {{"Multi", {0, 1, 2, 3}}};
+    auto result = prepare_character_parts(set, 0);
+    if (!result.ok) std::cerr << "multi-part error: " << result.error << '\n';
+    CHECK(result.ok && result.value.parts.size() == 2 && result.value.vertices.empty());
+    CHECK(result.value.parts[0].texture == 2 && result.value.parts[1].texture == 3);
+    CHECK(result.value.vertex_count() == 8 && result.value.index_count() == 12);
+    double body_x = 0, head_x = 0;
+    for (const auto& vertex : result.value.parts[0].vertices) body_x += vertex.position[0];
+    for (const auto& vertex : result.value.parts[1].vertices) head_x += vertex.position[0];
+    CHECK(body_x / 4 < head_x / 4);
+
+    set.assets = {{"body.obj", {body.begin(), body.end()}, {}},
+                  {"head.obj", {head.begin(), head.end()}, {}}, texture("shared.dds")};
+    set.mods[0].assets = {0, 1, 2};
+    result = prepare_character_parts(set, 0);
+    CHECK(result.ok && result.value.parts.size() == 2);
+    CHECK(result.value.parts[0].texture == 2 && result.value.parts[1].texture == 2);
+
+    set.assets = {{"body.obj", {body.begin(), body.end()}, {}},
+                  {"head.obj", {head.begin(), head.end()}, {}}, texture("body.dds"), texture("other.dds")};
+    set.mods[0].assets = {0, 1, 2, 3};
+    CHECK(!prepare_character_parts(set, 0).ok);
+
+    const auto base = fixture();
+    set.assets = {base.assets[0], base.assets[4], base.assets[5],
+                  base.assets[0], base.assets[4], base.assets[5]};
+    set.assets[0].path = "body.vb";
+    set.assets[1].path = "body.ib";
+    set.assets[2].path = "body.dds";
+    set.assets[3].path = "head.vb";
+    set.assets[4].path = "head.ib";
+    set.assets[5].path = "head.dds";
+    set.mods[0].assets = {0, 1, 2, 3, 4, 5};
+    result = prepare_character_parts(set, 0);
+    CHECK(result.ok && result.value.parts.size() == 2 && !result.value.rigged());
+}
+
 } // namespace
 
 int main() {
@@ -335,5 +382,6 @@ int main() {
     test_skin();
     test_skin_errors();
     test_obj();
+    test_multiple_parts();
     std::cout << "Character tests passed\n";
 }

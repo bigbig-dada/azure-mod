@@ -41,7 +41,11 @@ void write_bitmap(const fs::path& path, std::vector<std::uint32_t>& frame) {
 
 int run_preview(int argc, char* argv[]) try {
     if (argc < 5 || !argv[1][0]) return 2;
-    for (int i : {3, 4}) {
+    int name_end = 3;
+    while (name_end < argc && argv[name_end][0] && std::string_view(argv[name_end]).find("--") != 0) ++name_end;
+    const auto count = static_cast<std::size_t>(name_end - 3);
+    if (count < 2 || count > 4) return 2;
+    for (int i = 3; i < name_end; ++i) {
         if (!argv[i][0] || std::string_view(argv[i]).find("--") == 0) return 2;
     }
     bool warp = false, benchmark = false, playing = true;
@@ -49,7 +53,7 @@ int run_preview(int argc, char* argv[]) try {
     std::uint32_t gpu_budget_mib = 0;
     std::vector<apmod::DrawKey> draws;
     fs::path output;
-    for (int i = 5; i < argc; ++i) {
+    for (int i = name_end; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--warp" && !warp) warp = true;
         else if (arg == "--bench-skin" && !benchmark) benchmark = true;
@@ -78,7 +82,9 @@ int run_preview(int argc, char* argv[]) try {
     if (benchmark && (!output.empty() || !playing)) return 2;
     if (!draws.empty() && (draws.size() != 2 || output.empty())) return 2;
 
-    auto loaded = apmod::preload_mods(fs::u8path(argv[1]), {argv[3], argv[4]}, apmod::preview_budget);
+    std::vector<std::string> names;
+    for (int i = 3; i < name_end; ++i) names.emplace_back(argv[i]);
+    auto loaded = apmod::preload_mods(fs::u8path(argv[1]), names, apmod::preview_budget);
     if (!loaded.ok) throw std::runtime_error(loaded.error);
     std::array<std::size_t, 3> slots{0, 1, 0};
     if (!draws.empty()) {
@@ -92,17 +98,18 @@ int run_preview(int argc, char* argv[]) try {
         std::cout << "Draw slots (zero-based): " << slots[0] << ' ' << slots[1] << ' ' << slots[2]
                   << " hits=" << matcher.stats().hits << " misses=" << matcher.stats().misses << '\n';
     }
-    std::vector<apmod::CharacterModel> models(2);
+    std::vector<apmod::CharacterModel> models(names.size());
     for (std::size_t i = 0; i < models.size(); ++i) {
         const auto& name = loaded.value.mods[i].name;
-        auto model = apmod::prepare_character(loaded.value, i);
+        auto model = apmod::prepare_character_parts(loaded.value, i);
         if (!model.ok) throw std::runtime_error(name + ": " + model.error);
         models[i] = std::move(model.value);
-        const auto& texture = loaded.value.assets[models[i].texture];
-        std::cout << "[" << i + 1 << "] " << name << "  vertices=" << models[i].vertices.size()
-                  << " triangles=" << models[i].indices.size() / 3 << " texture=" << texture.dds->width
-                  << 'x' << texture.dds->height << " bones=" << models[i].bones.size() << '\n';
-        if (benchmark && models[i].bones.empty()) throw std::runtime_error("--bench-skin requires two rigged models");
+        const auto& texture = loaded.value.assets[models[i].parts.empty() ? models[i].texture : models[i].parts.front().texture];
+        std::cout << "[" << i + 1 << "] " << name << "  vertices=" << models[i].vertex_count()
+                  << " triangles=" << models[i].index_count() / 3 << " parts="
+                  << (models[i].parts.empty() ? 1 : models[i].parts.size()) << " texture=" << texture.dds->width
+                  << 'x' << texture.dds->height << " rigged=" << models[i].rigged() << '\n';
+        if (benchmark && !models[i].rigged()) throw std::runtime_error("--bench-skin requires rigged models");
     }
     std::optional<apmod::PreviewWindow> window;
     if (output.empty() && !benchmark) {

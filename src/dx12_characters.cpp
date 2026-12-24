@@ -1,5 +1,6 @@
 #include "dx12_characters.hpp"
 
+#include <algorithm>
 #include <array>
 #include <climits>
 #include <cmath>
@@ -122,10 +123,30 @@ struct BufferUpload {
     UINT bytes;
 };
 
-struct ModelUpload {
+struct PartInput {
+    const std::vector<MeshVertex>* vertices;
+    const std::vector<std::uint32_t>* indices;
+    const std::vector<Bone>* bones;
+    const std::vector<SkinWeights>* skin;
+    std::size_t texture;
+};
+
+struct PartUpload {
     BufferUpload vertices, indices, weights;
     dx12::TextureUpload texture;
 };
+
+std::vector<PartInput> describe_parts(const CharacterModel& model) {
+    std::vector<PartInput> parts;
+    if (model.parts.empty()) {
+        parts.push_back({&model.vertices, &model.indices, &model.bones, &model.skin, model.texture});
+    } else {
+        parts.reserve(model.parts.size());
+        for (const auto& part : model.parts)
+            parts.push_back({&part.vertices, &part.indices, &part.bones, &part.skin, part.texture});
+    }
+    return parts;
+}
 
 Resource upload_buffer(ID3D12Device* device, ID3D12GraphicsCommandList* list, const void* data,
                        BufferUpload range, D3D12_RESOURCE_STATES state, const dx12::UploadBuffer& staging) {
@@ -142,7 +163,7 @@ Dx12Characters::Dx12Characters(ID3D12Device* device, ID3D12CommandQueue* queue, 
                                const std::vector<CharacterModel>& models, UINT64 gpu_budget) {
     if (!device || !queue || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT)
         throw std::runtime_error("character upload requires a device and direct queue");
-    if (models.empty() || models.size() > 2) throw std::runtime_error("expected one or two characters");
+    if (models.empty() || models.size() > 4) throw std::runtime_error("expected one to four characters");
     UINT64 staging_size = 0;
     const auto plan_buffer = [&](UINT bytes) {
         const BufferUpload range{staging_size, bytes};
@@ -150,38 +171,46 @@ Dx12Characters::Dx12Characters(ID3D12Device* device, ID3D12CommandQueue* queue, 
         memory_.default_bytes += dx12::buffer_allocation_size(device, bytes, D3D12_RESOURCE_STATE_COPY_DEST);
         return range;
     };
-    std::array<ModelUpload, 2> uploads{};
+    std::vector<std::vector<PartUpload>> uploads(models.size());
+    std::size_t descriptors = 0;
     for (std::size_t i = 0; i < models.size(); ++i) {
-        const auto& model = models[i];
-        if (model.texture >= resources.assets.size()) throw std::runtime_error("invalid character texture index");
-        if (model.vertices.empty() || model.indices.empty() || model.indices.size() % 3 != 0 ||
-            model.vertices.size() > UINT_MAX / sizeof(MeshVertex) || model.indices.size() > UINT_MAX / sizeof(std::uint32_t))
-            throw std::runtime_error("invalid character geometry size");
-        for (auto index : model.indices) {
-            if (index >= model.vertices.size()) throw std::runtime_error("invalid character vertex index");
-        }
-
-        auto& upload = uploads[i];
-        upload.vertices = plan_buffer(static_cast<UINT>(model.vertices.size() * sizeof(MeshVertex)));
-        upload.indices = plan_buffer(static_cast<UINT>(model.indices.size() * sizeof(std::uint32_t)));
-        if (!model.bones.empty()) {
-            if (model.bones.size() > max_bones || model.skin.size() != model.vertices.size() ||
-                model.vertices.size() > 65535 * 64) throw std::runtime_error("invalid skin size");
-            for (const auto& skin : model.skin) {
-                for (auto joint : skin.joints) {
-                    if (joint >= model.bones.size()) throw std::runtime_error("invalid skin joint");
-                }
+        const auto parts = describe_parts(models[i]);
+        if (parts.empty() || parts.size() > 64) throw std::runtime_error("invalid character part count");
+        descriptors += parts.size();
+        uploads[i].resize(parts.size());
+        for (std::size_t j = 0; j < parts.size(); ++j) {
+            const auto& part = parts[j];
+            if (part.texture >= resources.assets.size()) throw std::runtime_error("invalid character texture index");
+            if (part.vertices->empty() || part.indices->empty() || part.indices->size() % 3 != 0 ||
+                part.vertices->size() > UINT_MAX / sizeof(MeshVertex) ||
+                part.indices->size() > UINT_MAX / sizeof(std::uint32_t))
+                throw std::runtime_error("invalid character geometry size");
+            for (auto index : *part.indices) {
+                if (index >= part.vertices->size()) throw std::runtime_error("invalid character vertex index");
             }
-            upload.weights = plan_buffer(static_cast<UINT>(model.skin.size() * sizeof(SkinWeights)));
-            memory_.default_bytes += dx12::buffer_allocation_size(device, upload.vertices.bytes,
-                                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            const auto bytes = model.bones.size() * sizeof(BoneMatrix);
-            if (bytes > palette_stride_) palette_stride_ = bytes;
+            auto& upload = uploads[i][j];
+            upload.vertices = plan_buffer(static_cast<UINT>(part.vertices->size() * sizeof(MeshVertex)));
+            upload.indices = plan_buffer(static_cast<UINT>(part.indices->size() * sizeof(std::uint32_t)));
+            if (!part.bones->empty()) {
+                if (part.bones->size() > max_bones || part.skin->size() != part.vertices->size() ||
+                    part.vertices->size() > 65535 * 64) throw std::runtime_error("invalid skin size");
+                for (const auto& skin : *part.skin) {
+                    for (auto joint : skin.joints) {
+                        if (joint >= part.bones->size()) throw std::runtime_error("invalid skin joint");
+                    }
+                }
+                upload.weights = plan_buffer(static_cast<UINT>(part.skin->size() * sizeof(SkinWeights)));
+                memory_.default_bytes += dx12::buffer_allocation_size(device, upload.vertices.bytes,
+                                                                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                const auto bytes = part.bones->size() * sizeof(BoneMatrix);
+                if (bytes > palette_stride_) palette_stride_ = bytes;
+                palette_parts_ = std::max(palette_parts_, parts.size());
+            }
+            upload.texture = dx12::plan_texture(device, resources.assets[part.texture], staging_size);
+            memory_.default_bytes += dx12::allocation_size(device, upload.texture.desc);
         }
-        upload.texture = dx12::plan_texture(device, resources.assets[model.texture], staging_size);
-        memory_.default_bytes += dx12::allocation_size(device, upload.texture.desc);
     }
-    const auto palette_size = palette_count * palette_stride_;
+    const auto palette_size = palette_count * palette_parts_ * palette_stride_;
     if (palette_size) memory_.palette_bytes = dx12::buffer_allocation_size(device, palette_size,
                                                                           D3D12_RESOURCE_STATE_GENERIC_READ);
     memory_.staging_bytes = dx12::buffer_allocation_size(device, staging_size, D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -191,7 +220,7 @@ Dx12Characters::Dx12Characters(ID3D12Device* device, ID3D12CommandQueue* queue, 
     slots_.resize(models.size());
     root_ = character_root(device);
     pipeline_ = character_pipeline(device, root_.Get());
-    heap_ = dx12::create_srv_heap(device, static_cast<UINT>(models.size()));
+    heap_ = dx12::create_srv_heap(device, static_cast<UINT>(descriptors));
     const auto stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     auto cpu = heap_->GetCPUDescriptorHandleForHeapStart();
     auto gpu = heap_->GetGPUDescriptorHandleForHeapStart();
@@ -200,34 +229,39 @@ Dx12Characters::Dx12Characters(ID3D12Device* device, ID3D12CommandQueue* queue, 
     auto list = dx12::create_direct_list(device, allocator, nullptr);
     const dx12::UploadBuffer staging(device, staging_size);
     for (std::size_t i = 0; i < models.size(); ++i) {
-        const auto& model = models[i];
-        const auto& upload = uploads[i];
+        const auto parts = describe_parts(models[i]);
         auto& slot = slots_[i];
-        auto vertex_state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
-        if (!model.bones.empty()) {
-            slot.bones = model.bones;
-            vertex_state |= D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            slot.buffers.weights = upload_buffer(device, list.Get(), model.skin.data(), upload.weights,
-                                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, staging);
-            slot.skinned = dx12::buffer(device, upload.vertices.bytes, D3D12_HEAP_TYPE_DEFAULT,
-                                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        slot.parts.resize(parts.size());
+        for (std::size_t j = 0; j < parts.size(); ++j) {
+            const auto& part = parts[j];
+            const auto& upload = uploads[i][j];
+            auto& target = slot.parts[j];
+            auto vertex_state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+            if (!part.bones->empty()) {
+                target.bones = *part.bones;
+                vertex_state |= D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                target.buffers.weights = upload_buffer(device, list.Get(), part.skin->data(), upload.weights,
+                                                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, staging);
+                target.skinned = dx12::buffer(device, upload.vertices.bytes, D3D12_HEAP_TYPE_DEFAULT,
+                                              D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            }
+            target.buffers.vertices = upload_buffer(device, list.Get(), part.vertices->data(), upload.vertices,
+                                                    vertex_state, staging);
+            target.buffers.indices = upload_buffer(device, list.Get(), part.indices->data(), upload.indices,
+                                                   D3D12_RESOURCE_STATE_INDEX_BUFFER, staging);
+            target.buffers.texture = dx12::upload_texture(device, list.Get(), upload.texture, cpu,
+                                                          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, staging);
+            const auto format = upload.texture.desc.Format;
+            target.srgb = format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+                          format == DXGI_FORMAT_BC1_UNORM_SRGB || format == DXGI_FORMAT_BC2_UNORM_SRGB ||
+                          format == DXGI_FORMAT_BC3_UNORM_SRGB || format == DXGI_FORMAT_BC7_UNORM_SRGB;
+            target.vertex_view = {target.buffers.vertices->GetGPUVirtualAddress(), upload.vertices.bytes, sizeof(MeshVertex)};
+            target.index_view = {target.buffers.indices->GetGPUVirtualAddress(), upload.indices.bytes, DXGI_FORMAT_R32_UINT};
+            target.index_count = static_cast<UINT>(part.indices->size());
+            target.srv = gpu;
+            cpu.ptr += stride;
+            gpu.ptr += stride;
         }
-        slot.buffers.vertices = upload_buffer(device, list.Get(), model.vertices.data(), upload.vertices,
-                                             vertex_state, staging);
-        slot.buffers.indices = upload_buffer(device, list.Get(), model.indices.data(), upload.indices,
-                                            D3D12_RESOURCE_STATE_INDEX_BUFFER, staging);
-        slot.buffers.texture = dx12::upload_texture(device, list.Get(), upload.texture, cpu,
-                                                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, staging);
-        const auto format = upload.texture.desc.Format;
-        slot.srgb = format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
-                    format == DXGI_FORMAT_BC1_UNORM_SRGB || format == DXGI_FORMAT_BC2_UNORM_SRGB ||
-                    format == DXGI_FORMAT_BC3_UNORM_SRGB || format == DXGI_FORMAT_BC7_UNORM_SRGB;
-        slot.vertex_view = {slot.buffers.vertices->GetGPUVirtualAddress(), upload.vertices.bytes, sizeof(MeshVertex)};
-        slot.index_view = {slot.buffers.indices->GetGPUVirtualAddress(), upload.indices.bytes, DXGI_FORMAT_R32_UINT};
-        slot.index_count = static_cast<UINT>(model.indices.size());
-        slot.srv = gpu;
-        cpu.ptr += stride;
-        gpu.ptr += stride;
     }
     if (palette_size) {
         skinner_.emplace(device);
@@ -238,11 +272,12 @@ Dx12Characters::Dx12Characters(ID3D12Device* device, ID3D12CommandQueue* queue, 
     dx12::execute_and_wait(device, queue, list.Get());
 }
 
-D3D12_VERTEX_BUFFER_VIEW Dx12Characters::pose_vertices(ID3D12GraphicsCommandList* list, std::size_t slot,
-                                                       float pose, std::size_t page) {
-    if (!list || slot >= slots_.size() || page >= palette_count || !(pose >= -1 && pose <= 1))
+D3D12_VERTEX_BUFFER_VIEW Dx12Characters::pose_part(ID3D12GraphicsCommandList* list, std::size_t slot,
+                                                  std::size_t index, float pose, std::size_t page) {
+    if (!list || slot >= slots_.size() || index >= slots_[slot].parts.size() ||
+        page >= palette_count || !(pose >= -1 && pose <= 1))
         throw std::runtime_error("invalid character pose parameters");
-    auto& model = slots_[slot];
+    auto& model = slots_[slot].parts[index];
     auto view = model.vertex_view;
     if (!model.skinned || pose == 0) return view;
     view.BufferLocation = model.skinned->GetGPUVirtualAddress();
@@ -254,7 +289,7 @@ D3D12_VERTEX_BUFFER_VIEW Dx12Characters::pose_vertices(ID3D12GraphicsCommandList
     // Compose in cached memory: reading parent transforms from an upload heap can be very slow.
     BonePalette palette;
     build_palette(model.bones, pose, palette);
-    const auto offset = page * palette_stride_;
+    const auto offset = (page * palette_parts_ + index) * palette_stride_;
     std::memcpy(static_cast<std::byte*>(mapped_) + offset, palette.data(), model.bones.size() * sizeof(BoneMatrix));
     constexpr auto vb = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
     constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -268,27 +303,40 @@ D3D12_VERTEX_BUFFER_VIEW Dx12Characters::pose_vertices(ID3D12GraphicsCommandList
     return view;
 }
 
+D3D12_VERTEX_BUFFER_VIEW Dx12Characters::pose_vertices(ID3D12GraphicsCommandList* list, std::size_t slot,
+                                                       float pose, std::size_t page) {
+    return pose_part(list, slot, 0, pose, page);
+}
+
+void Dx12Characters::pose_model(ID3D12GraphicsCommandList* list, std::size_t slot, float pose, std::size_t page) {
+    if (slot >= slots_.size()) throw std::runtime_error("invalid character pose parameters");
+    for (std::size_t part = 0; part < slots_[slot].parts.size(); ++part) pose_part(list, slot, part, pose, page);
+}
+
 void Dx12Characters::draw(ID3D12GraphicsCommandList* list, std::size_t slot, float yaw_radians, float aspect,
                            float pose, std::size_t page, float pitch_radians, float zoom) {
     if (!std::isfinite(yaw_radians) || !std::isfinite(pitch_radians) ||
         !std::isfinite(aspect) || aspect <= 0 || !std::isfinite(zoom) || zoom <= 0)
         throw std::runtime_error("invalid character draw parameters");
-    const auto vertices = pose_vertices(list, slot, pose, page);
-    const auto& model = slots_[slot];
-    // Fit the unit square to the shorter viewport dimension, including portrait views.
-    const float view[] = {std::cos(yaw_radians), std::sin(yaw_radians),
-                          std::cos(pitch_radians), std::sin(pitch_radians), zoom,
-                          aspect > 1.0f ? 1.0f / aspect : 1.0f, aspect < 1.0f ? aspect : 1.0f,
-                          model.srgb ? 1.0f : 0.0f};
+    if (slot >= slots_.size() || slots_[slot].parts.empty()) throw std::runtime_error("invalid character slot");
     list->SetPipelineState(pipeline_.Get());
     list->SetGraphicsRootSignature(root_.Get());
     list->SetDescriptorHeaps(1, heap_.GetAddressOf());
-    list->SetGraphicsRoot32BitConstants(0, 9, view, 0);
-    list->SetGraphicsRootDescriptorTable(1, model.srv);
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    list->IASetVertexBuffers(0, 1, &vertices);
-    list->IASetIndexBuffer(&model.index_view);
-    list->DrawIndexedInstanced(model.index_count, 1, 0, 0, 0);
+    for (std::size_t index = 0; index < slots_[slot].parts.size(); ++index) {
+        const auto vertices = pose_part(list, slot, index, pose, page);
+        const auto& model = slots_[slot].parts[index];
+        // Fit the unit square to the shorter viewport dimension, including portrait views.
+        const float view[] = {std::cos(yaw_radians), std::sin(yaw_radians),
+                              std::cos(pitch_radians), std::sin(pitch_radians), zoom,
+                              aspect > 1.0f ? 1.0f / aspect : 1.0f, aspect < 1.0f ? aspect : 1.0f,
+                              model.srgb ? 1.0f : 0.0f};
+        list->SetGraphicsRoot32BitConstants(0, 9, view, 0);
+        list->SetGraphicsRootDescriptorTable(1, model.srv);
+        list->IASetVertexBuffers(0, 1, &vertices);
+        list->IASetIndexBuffer(&model.index_view);
+        list->DrawIndexedInstanced(model.index_count, 1, 0, 0, 0);
+    }
 }
 
 } // namespace apmod

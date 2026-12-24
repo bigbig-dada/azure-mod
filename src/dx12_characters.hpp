@@ -28,18 +28,23 @@ public:
                    const std::vector<CharacterModel>& models, UINT64 gpu_budget);
     const CharacterMemory& memory() const { return memory_; }
     std::size_t size() const { return slots_.size(); }
-    bool rigged(std::size_t slot) const { return !slots_.at(slot).bones.empty(); }
+    std::size_t part_count(std::size_t slot) const { return slots_.at(slot).parts.size(); }
+    bool rigged(std::size_t slot) const {
+        const auto& parts = slots_.at(slot).parts;
+        return std::any_of(parts.begin(), parts.end(), [](const auto& part) { return !part.bones.empty(); });
+    }
     void draw(ID3D12GraphicsCommandList* list, std::size_t slot, float yaw_radians, float aspect,
                float pose, std::size_t page, float pitch_radians = 0, float zoom = 1);
     D3D12_VERTEX_BUFFER_VIEW pose_vertices(ID3D12GraphicsCommandList* list, std::size_t slot,
                                            float pose, std::size_t page);
+    void pose_model(ID3D12GraphicsCommandList* list, std::size_t slot, float pose, std::size_t page);
     const SkinStats& stats() const { return stats_; }
 
 private:
     struct Buffers {
         dx12::Resource vertices, indices, texture, weights;
     };
-    struct Slot {
+    struct Part {
         Buffers buffers;
         D3D12_VERTEX_BUFFER_VIEW vertex_view;
         D3D12_INDEX_BUFFER_VIEW index_view;
@@ -50,6 +55,9 @@ private:
         dx12::Resource skinned;
         float cached_pose = 0;
     };
+    struct Slot {
+        std::vector<Part> parts;
+    };
 
     dx12::ComPtr<ID3D12RootSignature> root_;
     dx12::ComPtr<ID3D12PipelineState> pipeline_;
@@ -59,8 +67,11 @@ private:
     dx12::Resource palettes_;
     void* mapped_ = nullptr;
     std::size_t palette_stride_ = 0;
+    std::size_t palette_parts_ = 1;
     SkinStats stats_;
     CharacterMemory memory_;
+    D3D12_VERTEX_BUFFER_VIEW pose_part(ID3D12GraphicsCommandList* list, std::size_t slot,
+                                       std::size_t part, float pose, std::size_t page);
 };
 
 } // namespace apmod

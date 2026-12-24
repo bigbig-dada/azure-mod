@@ -15,7 +15,7 @@ CORE_LIB := $(BUILD_DIR)/libapmod.a
 
 CLI_BIN := $(BUILD_DIR)/apmod
 CLI_SRCS := apps/apmod_cli/main.cpp apps/apmod_cli/bench.cpp
-TEST_BINS := $(BUILD_DIR)/test_core $(BUILD_DIR)/test_dds $(BUILD_DIR)/test_resident $(BUILD_DIR)/test_character $(BUILD_DIR)/test_draw_matcher
+TEST_BINS := $(BUILD_DIR)/test_core $(BUILD_DIR)/test_dds $(BUILD_DIR)/test_resident $(BUILD_DIR)/test_character $(BUILD_DIR)/test_draw_matcher $(BUILD_DIR)/test_slot_cache
 
 .PHONY: all test clean
 

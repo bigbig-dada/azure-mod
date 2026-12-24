@@ -73,7 +73,7 @@ if(WIN32)
     list(APPEND apmod_targets apmod_manager)
 endif()
 if(BUILD_TESTING)
-    set(test_suites core dds resident character draw_matcher)
+    set(test_suites core dds resident character draw_matcher slot_cache)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         add_test(NAME cli_zip_import COMMAND ${Python3_EXECUTABLE}

@@ -141,7 +141,7 @@ std::wstring describe(const apmod::IndexedMod& mod) {
 std::string view_mods(HWND manager, const fs::path& library, const std::vector<std::string>& names, bool warp) try {
     auto batch = apmod::load_preview(library, names);
     const bool rigged = std::any_of(batch.models.begin(), batch.models.end(),
-                                    [](const auto& model) { return !model.bones.empty(); });
+                                    [](const auto& model) { return model.rigged(); });
     apmod::PreviewWindow window(library, batch.resources, batch.models, warp);
     apmod::Dx12View view(window.handle(), warp, batch.resources, batch.models);
     batch = {};

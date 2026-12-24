@@ -35,7 +35,7 @@ private:
     bool playing = true;
     int drag_x = 0, drag_y = 0;
     bool dirty = true, close = false, reload = false;
-    std::array<bool, 2> rigged{};
+    std::array<bool, 4> rigged{};
 };
 
 } // namespace apmod
