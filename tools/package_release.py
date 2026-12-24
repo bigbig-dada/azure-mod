@@ -30,8 +30,9 @@ def main() -> int:
     manager = find_binary(args.build_dir, "apmod_manager.exe")
     cli = find_binary(args.build_dir, "apmod.exe")
     generator = root / "tools" / "make_character_demo.py"
+    analyzer = root / "tools" / "analyze_frames.py"
     documents = [root / "README.md", root / "docs" / "architecture.md"]
-    for path in (manager, cli, generator, *documents):
+    for path in (manager, cli, generator, analyzer, *documents):
         if not path.is_file():
             raise FileNotFoundError(path)
 
@@ -45,6 +46,7 @@ def main() -> int:
         (manager, "apmod_manager.exe"),
         (cli, "apmod.exe"),
         (generator, "make_character_demo.py"),
+        (analyzer, "analyze_frames.py"),
         (documents[0], "README.md"),
         (documents[1], "docs/architecture.md"),
     ]

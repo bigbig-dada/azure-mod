@@ -35,6 +35,9 @@ jobs:
       - name: Run unit tests
         run: ctest --test-dir build -C Release --output-on-failure
 
+      - name: Run frame analysis tests
+        run: python -m unittest discover -s tests -p test_analyze_frames.py
+
       - name: Report failed test log
         if: failure()
         shell: pwsh

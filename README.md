@@ -230,6 +230,22 @@ apmod <mods_dir> inspect <mod_name> [--catalog <file>] [--cache <file> | --no-ca
 
 `scan`、`doctor`、`inspect` 默认按 Mod 库路径隔离索引缓存。`--cache` 应指向库外的新文件或已有 apmod 索引，不要指定 Mod 文件或 Hash 表。缓存被占用、无法识别或不能写入时会提示 `cache not updated`，不影响扫描结果和诊断退出码。`--no-cache` 不读写缓存，适合在手动修改 INI 后强制复查。
 
+## 分析实机帧时间 CSV
+
+`tools/analyze_frames.py` 直接读取 PresentMon 或 CapFrameX 导出的 CSV，自动识别 `MsBetweenPresents` / `FrameTime` 等常见列名，并支持逗号和分号分隔。按 **A 原版、B 空载、C 启用 Mod** 的顺序传入：
+
+```bash
+python tools/analyze_frames.py captures/A.csv captures/B.csv captures/C.csv \
+  --labels A B C --switch-at 12.4,30.1 --window-ms 100 --json report.json
+```
+
+- `Avg FPS` 由全部帧时间平均值换算；`1% Low FPS` 使用最慢 1% 帧的平均值，样本不足一帧时取最慢帧。
+- `P99 ms` 是最近秩法的第 99 百分位帧时间，同时给出对应的 `P99 FPS`。
+- `Loss vs base` 按 `(A 组 FPS − 当前组 FPS) / A 组 FPS × 100%` 计算，负数表示当前组更快。
+- `--switch-at` 使用同一段录制的绝对秒数；每个切换点输出 ±窗口内的最大帧时间、峰值 FPS、相对中位数的超出值和长帧次数。没有时间列时按帧时间累计生成时间轴。
+
+脚本只分析提供的样本，不替代固定场景、画质、驱动和客户端版本的实机对照。合成数据测试见 `tests/test_analyze_frames.py`。
+
 ## 安装与恢复
 
 先解压到 Mod 库外，再指定单套外观所在的文件夹。下面的命令不会修改下载目录：

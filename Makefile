@@ -38,6 +38,7 @@ test: $(CLI_BIN) $(TEST_BINS)
 	@for suite in $(TEST_BINS); do "$$suite" || exit 1; done
 	bash tests/test_cli.sh $(CLI_BIN)
 	bash tests/test_bench.sh $(CLI_BIN)
+	python3 tests/test_analyze_frames.py
 
 clean:
 	rm -rf $(BUILD_DIR)

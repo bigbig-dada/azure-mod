@@ -78,6 +78,8 @@ if(BUILD_TESTING)
     if(Python3_Interpreter_FOUND)
         add_test(NAME cli_zip_import COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_zip.py $<TARGET_FILE:apmod>)
+        add_test(NAME frame_csv_analysis COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_analyze_frames.py)
     endif()
     if(WIN32)
         list(APPEND test_suites dx12 skinner)
