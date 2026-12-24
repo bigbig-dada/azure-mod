@@ -81,15 +81,22 @@ Result<Dx12Report> probe_dx12(const ResidentSet& set, std::uint32_t iterations, 
     auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
     auto gpu = heap->GetGPUDescriptorHandleForHeapStart();
     const D3D12_GPU_DESCRIPTOR_HANDLE handles[] = {gpu, {gpu.ptr + stride}};
-    // Keep the textures and their staging buffers alive until the fence completes.
-    dx12::Resource first_upload, second_upload;
-    constexpr auto state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    auto first_texture = dx12::upload_texture(device.Get(), list.Get(), first, cpu, state, first_upload);
-    cpu.ptr += stride;
-    auto second_texture = dx12::upload_texture(device.Get(), list.Get(), second, cpu, state, second_upload);
-
+    UINT64 staging_size = 0;
+    const auto a = dx12::plan_texture(device.Get(), first, staging_size);
+    const auto b = dx12::plan_texture(device.Get(), second, staging_size);
     UINT64 ticks[2];
     const auto color_bytes = iterations * sizeof(std::uint32_t);
+    const auto textures = dx12::allocation_size(device.Get(), a.desc) + dx12::allocation_size(device.Get(), b.desc);
+    dx12::memory_budget(device.Get()).require(
+        textures + dx12::buffer_allocation_size(device.Get(), color_bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        dx12::buffer_allocation_size(device.Get(), staging_size, D3D12_RESOURCE_STATE_GENERIC_READ) +
+        dx12::buffer_allocation_size(device.Get(), sizeof(ticks) + color_bytes, D3D12_RESOURCE_STATE_COPY_DEST));
+    const dx12::UploadBuffer staging(device.Get(), staging_size);
+    constexpr auto state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    auto first_texture = dx12::upload_texture(device.Get(), list.Get(), a, cpu, state, staging);
+    cpu.ptr += stride;
+    auto second_texture = dx12::upload_texture(device.Get(), list.Get(), b, cpu, state, staging);
+
     auto output = dx12::buffer(device.Get(), color_bytes, D3D12_HEAP_TYPE_DEFAULT,
                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     auto readback = dx12::buffer(device.Get(), sizeof(ticks) + color_bytes, D3D12_HEAP_TYPE_READBACK,

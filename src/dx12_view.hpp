@@ -6,22 +6,35 @@
 
 #include <dxgi1_4.h>
 #include <array>
-#include <optional>
+#include <functional>
+#include <future>
+#include <memory>
 
 namespace apmod {
+
+struct CharacterBatch {
+    ResidentSet resources;
+    std::vector<CharacterModel> models;
+};
 
 class Dx12View {
 public:
     static constexpr UINT size = 640;
     using Captures = std::array<std::vector<std::uint32_t>, 3>;
 
-    Dx12View(HWND window, bool warp, const ResidentSet& resources, const std::array<CharacterModel, 2>& models);
+    Dx12View(HWND window, bool warp, const ResidentSet& resources, const std::vector<CharacterModel>& models,
+             UINT64 gpu_budget = UINT64_MAX);
     ~Dx12View();
     Dx12View(const Dx12View&) = delete;
     Dx12View& operator=(const Dx12View&) = delete;
 
     const std::string& adapter() const { return adapter_; }
     const SkinStats& skin_stats() const { return characters_->stats(); }
+    const CharacterMemory& memory() const { return characters_->memory(); }
+    bool rigged(std::size_t slot) const { return characters_->rigged(slot); }
+    bool reload_busy() const { return pending_.valid() || retired_; }
+    bool start_reload(std::function<CharacterBatch()> load);
+    bool poll_reload();
     bool present(std::size_t slot, float yaw, float pose);
     Captures capture_switch(std::array<float, 3> poses = {}, std::array<std::size_t, 3> slots = {0, 1, 0});
     static constexpr std::size_t skin_warmup = 4;
@@ -46,8 +59,10 @@ private:
     Ptr<ID3D12Resource> depth_;
     std::array<Target, 2> targets_;
     Ptr<ID3D12GraphicsCommandList> list_;
-    std::optional<Dx12Characters> characters_;
-    UINT64 submitted_ = 0;
+    const UINT64 gpu_budget_;
+    UINT64 submitted_ = 0, retire_after_ = 0;
+    std::unique_ptr<Dx12Characters> characters_, retired_;
+    std::future<std::unique_ptr<Dx12Characters>> pending_;
 
     void begin(Target& target);
     void draw(const Target& target, std::size_t slot, float yaw, float pose, std::size_t page);

@@ -27,7 +27,7 @@ void print_usage(const char* prog) {
               << "  " << prog << " <player_log> check-dx12\n"
               << "  " << prog << " <unity_player.exe> launch-dx12 [--timeout <1-600 seconds>]  (Windows)\n"
               << "  " << prog << " <mods_dir> bench <mod_a> <mod_b> [--iterations <n>] [--budget-mib <n>] [--draw <hash> <first_index> <index_count>]... [--dx12 [--warp]]\n"
-              << "  " << prog << " <mods_dir> preview <mod_a> <mod_b> [--warp] [--bench-skin | [--pose <-1..1>] [--capture <new_dir> [--draw <hash> <first_index> <index_count> (twice)]]]  (Windows DX12)\n"
+              << "  " << prog << " <mods_dir> preview <mod_a> <mod_b> [--warp] [--gpu-budget-mib <n>] [--bench-skin | [--pose <-1..1>] [--capture <new_dir> [--draw <hash> <first_index> <index_count> (twice)]]]  (Windows DX12)\n"
               << "  " << prog << " <mods_dir> install <source_dir> [--dry-run]\n"
               << "  " << prog << " <mods_dir> uninstall <mod_name> [--dry-run]\n"
               << "  " << prog << " <mods_dir> trash\n"

@@ -71,6 +71,43 @@ ComPtr<ID3D12DescriptorHeap> create_srv_heap(ID3D12Device* device, UINT count) {
     return heap;
 }
 
+MemoryBudget memory_budget(ID3D12Device* device) {
+    D3D12_FEATURE_DATA_ARCHITECTURE arch{};
+    check(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &arch, sizeof(arch)), "Query GPU architecture");
+    ComPtr<IDXGIFactory4> factory;
+    check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
+    ComPtr<IDXGIAdapter3> adapter;
+    check(factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter)), "EnumAdapterByLuid");
+    auto available = [&](DXGI_MEMORY_SEGMENT_GROUP group) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+        check(adapter->QueryVideoMemoryInfo(0, group, &info), "QueryVideoMemoryInfo");
+        return info.Budget > info.CurrentUsage ? info.Budget - info.CurrentUsage : UINT64{0};
+    };
+    return {arch.UMA != FALSE, available(DXGI_MEMORY_SEGMENT_GROUP_LOCAL),
+            arch.UMA ? 0 : available(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)};
+}
+
+void MemoryBudget::require(UINT64 default_bytes, UINT64 transfer_bytes, UINT64 peak_limit) const {
+    auto verify = [](const char* scope, UINT64 required, UINT64 available) {
+        if (required > available) {
+            throw std::runtime_error(std::string("GPU budget exceeded (") + scope + "): required=" +
+                                     std::to_string(required) + " available=" + std::to_string(available) + " bytes");
+        }
+    };
+    if (transfer_bytes > UINT64_MAX - default_bytes) throw std::runtime_error("GPU allocation size overflow");
+    const auto peak = default_bytes + transfer_bytes;
+    verify("combined peak", peak, peak_limit);
+    // UPLOAD and READBACK share the local segment with DEFAULT on UMA devices only.
+    verify("DXGI local", uma ? peak : default_bytes, local_available);
+    if (!uma) verify("DXGI non-local", transfer_bytes, nonlocal_available);
+}
+
+UINT64 allocation_size(ID3D12Device* device, const D3D12_RESOURCE_DESC& desc) {
+    const auto bytes = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+    if (!bytes || bytes == UINT64_MAX) throw std::runtime_error("invalid GPU resource allocation size");
+    return bytes;
+}
+
 Resource allocate(ID3D12Device* device, const D3D12_RESOURCE_DESC& desc,
                   D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state) {
     D3D12_HEAP_PROPERTIES heap{};
@@ -82,7 +119,7 @@ Resource allocate(ID3D12Device* device, const D3D12_RESOURCE_DESC& desc,
     return resource;
 }
 
-Resource buffer(ID3D12Device* device, UINT64 size, D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state) {
+static D3D12_RESOURCE_DESC buffer_desc(UINT64 size, D3D12_RESOURCE_STATES state) {
     D3D12_RESOURCE_DESC desc{};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     desc.Width = size;
@@ -93,7 +130,23 @@ Resource buffer(ID3D12Device* device, UINT64 size, D3D12_HEAP_TYPE type, D3D12_R
     if (state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
         desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     }
-    return allocate(device, desc, type, state);
+    return desc;
+}
+
+UINT64 buffer_allocation_size(ID3D12Device* device, UINT64 size, D3D12_RESOURCE_STATES state) {
+    return allocation_size(device, buffer_desc(size, state));
+}
+
+Resource buffer(ID3D12Device* device, UINT64 size, D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state) {
+    return allocate(device, buffer_desc(size, state), type, state);
+}
+
+UploadBuffer::UploadBuffer(ID3D12Device* device, UINT64 size)
+    : resource(buffer(device, size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)) {
+    D3D12_RANGE no_read{};
+    void* data = nullptr;
+    check(resource->Map(0, &no_read, &data), "Map upload");
+    mapped = static_cast<std::uint8_t*>(data);
 }
 
 void transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource,
@@ -104,44 +157,46 @@ void transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource,
     list->ResourceBarrier(1, &barrier);
 }
 
-Resource upload_texture(ID3D12Device* device, ID3D12GraphicsCommandList* list, const ResidentAsset& asset,
-                        D3D12_CPU_DESCRIPTOR_HANDLE srv, D3D12_RESOURCE_STATES state, Resource& staging) {
+TextureUpload plan_texture(ID3D12Device* device, const ResidentAsset& asset, UINT64& staging_size) {
     if (!asset.dds || asset.dds->mips.empty()) throw std::runtime_error("DDS has no mip 0");
     const auto& dds = *asset.dds;
     const auto& mip = dds.mips.front();
-    D3D12_RESOURCE_DESC desc{};
+    TextureUpload texture{};
+    auto& desc = texture.desc;
     desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     desc.Width = dds.width;
     desc.Height = dds.height;
     desc.DepthOrArraySize = desc.MipLevels = 1;
     desc.SampleDesc.Count = 1;
     desc.Format = static_cast<DXGI_FORMAT>(dds.dxgi_format);
-    auto image = allocate(device, desc, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
 
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
-    UINT rows = 0;
-    UINT64 row_bytes = 0, size = 0;
-    device->GetCopyableFootprints(&desc, 0, 1, 0, &layout, &rows, &row_bytes, &size);
-    if (size == UINT64_MAX || !rows || !row_bytes || mip.width != dds.width || mip.height != dds.height ||
-        rows != mip.rows || row_bytes != mip.row_bytes || mip.offset > asset.bytes.size() ||
-        rows > (asset.bytes.size() - mip.offset) / mip.row_bytes) {
+    UINT64 size = 0;
+    device->GetCopyableFootprints(&desc, 0, 1, 0, &texture.layout, &texture.rows, &texture.row_bytes, &size);
+    if (size == UINT64_MAX || !texture.rows || !texture.row_bytes || mip.width != dds.width || mip.height != dds.height ||
+        texture.rows != mip.rows || texture.row_bytes != mip.row_bytes || mip.offset > asset.bytes.size() ||
+        mip.rows > (asset.bytes.size() - mip.offset) / mip.row_bytes) {
         throw std::runtime_error("invalid DDS mip 0 layout or byte count");
     }
-    staging = buffer(device, size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-    void* mapped = nullptr;
-    D3D12_RANGE no_read{0, 0};
-    check(staging->Map(0, &no_read, &mapped), "Map upload");
-    auto* dst = static_cast<std::uint8_t*>(mapped) + layout.Offset;
-    const auto* src = asset.bytes.data() + mip.offset;
-    for (std::size_t row = 0; row < mip.rows; ++row) {
-        std::memcpy(dst + row * layout.Footprint.RowPitch, src + row * mip.row_bytes, mip.row_bytes);
+    constexpr UINT64 mask = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1;
+    texture.layout.Offset = (staging_size + mask) & ~mask;
+    staging_size = texture.layout.Offset + size;
+    texture.source = asset.bytes.data() + mip.offset;
+    return texture;
+}
+
+Resource upload_texture(ID3D12Device* device, ID3D12GraphicsCommandList* list, const TextureUpload& texture,
+                        D3D12_CPU_DESCRIPTOR_HANDLE srv, D3D12_RESOURCE_STATES state, const UploadBuffer& staging) {
+    auto image = allocate(device, texture.desc, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+    auto* dst = staging.mapped + texture.layout.Offset;
+    for (std::size_t row = 0; row < texture.rows; ++row) {
+        std::memcpy(dst + row * texture.layout.Footprint.RowPitch,
+                    texture.source + row * texture.row_bytes, texture.row_bytes);
     }
-    staging->Unmap(0, nullptr);
 
     D3D12_TEXTURE_COPY_LOCATION from{}, to{};
-    from.pResource = staging.Get();
+    from.pResource = staging.resource.Get();
     from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    from.PlacedFootprint = layout;
+    from.PlacedFootprint = texture.layout;
     to.pResource = image.Get();
     to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);

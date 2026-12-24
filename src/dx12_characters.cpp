@@ -1,5 +1,6 @@
 #include "dx12_characters.hpp"
 
+#include <array>
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -109,16 +110,21 @@ ComPtr<ID3D12PipelineState> character_pipeline(ID3D12Device* device, ID3D12RootS
     return pipeline;
 }
 
+struct BufferUpload {
+    UINT64 offset;
+    UINT bytes;
+};
+
+struct ModelUpload {
+    BufferUpload vertices, indices, weights;
+    dx12::TextureUpload texture;
+};
+
 Resource upload_buffer(ID3D12Device* device, ID3D12GraphicsCommandList* list, const void* data,
-                       UINT bytes, D3D12_RESOURCE_STATES state, Resource& staging) {
-    auto buffer = dx12::buffer(device, bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
-    staging = dx12::buffer(device, bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-    D3D12_RANGE no_read{0, 0};
-    void* mapped = nullptr;
-    dx12::check(staging->Map(0, &no_read, &mapped), "Map geometry upload");
-    std::memcpy(mapped, data, bytes);
-    staging->Unmap(0, nullptr);
-    list->CopyBufferRegion(buffer.Get(), 0, staging.Get(), 0, bytes);
+                       BufferUpload range, D3D12_RESOURCE_STATES state, const dx12::UploadBuffer& staging) {
+    auto buffer = dx12::buffer(device, range.bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+    std::memcpy(staging.mapped + range.offset, data, range.bytes);
+    list->CopyBufferRegion(buffer.Get(), 0, staging.resource.Get(), range.offset, range.bytes);
     dx12::transition(list, buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, state);
     return buffer;
 }
@@ -126,19 +132,18 @@ Resource upload_buffer(ID3D12Device* device, ID3D12GraphicsCommandList* list, co
 } // namespace
 
 Dx12Characters::Dx12Characters(ID3D12Device* device, ID3D12CommandQueue* queue, const ResidentSet& resources,
-                               const std::array<CharacterModel, 2>& models) {
+                               const std::vector<CharacterModel>& models, UINT64 gpu_budget) {
     if (!device || !queue || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT)
         throw std::runtime_error("character upload requires a device and direct queue");
-    root_ = character_root(device);
-    pipeline_ = character_pipeline(device, root_.Get());
-    heap_ = dx12::create_srv_heap(device, 2);
-    const auto stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    auto cpu = heap_->GetCPUDescriptorHandleForHeapStart();
-    auto gpu = heap_->GetGPUDescriptorHandleForHeapStart();
-
-    ComPtr<ID3D12CommandAllocator> allocator;
-    auto list = dx12::create_direct_list(device, allocator, nullptr);
-    std::array<Buffers, 2> staging;
+    if (models.empty() || models.size() > 2) throw std::runtime_error("expected one or two characters");
+    UINT64 staging_size = 0;
+    const auto plan_buffer = [&](UINT bytes) {
+        const BufferUpload range{staging_size, bytes};
+        staging_size += bytes;
+        memory_.default_bytes += dx12::buffer_allocation_size(device, bytes, D3D12_RESOURCE_STATE_COPY_DEST);
+        return range;
+    };
+    std::array<ModelUpload, 2> uploads{};
     for (std::size_t i = 0; i < models.size(); ++i) {
         const auto& model = models[i];
         if (model.texture >= resources.assets.size()) throw std::runtime_error("invalid character texture index");
@@ -149,10 +154,9 @@ Dx12Characters::Dx12Characters(ID3D12Device* device, ID3D12CommandQueue* queue, 
             if (index >= model.vertices.size()) throw std::runtime_error("invalid character vertex index");
         }
 
-        auto& slot = slots_[i];
-        const auto vb_size = static_cast<UINT>(model.vertices.size() * sizeof(MeshVertex));
-        const auto ib_size = static_cast<UINT>(model.indices.size() * sizeof(std::uint32_t));
-        auto vertex_state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+        auto& upload = uploads[i];
+        upload.vertices = plan_buffer(static_cast<UINT>(model.vertices.size() * sizeof(MeshVertex)));
+        upload.indices = plan_buffer(static_cast<UINT>(model.indices.size() * sizeof(std::uint32_t)));
         if (!model.bones.empty()) {
             if (model.bones.size() > max_bones || model.skin.size() != model.vertices.size() ||
                 model.vertices.size() > 65535 * 64) throw std::runtime_error("invalid skin size");
@@ -161,37 +165,66 @@ Dx12Characters::Dx12Characters(ID3D12Device* device, ID3D12CommandQueue* queue, 
                     if (joint >= model.bones.size()) throw std::runtime_error("invalid skin joint");
                 }
             }
-            slot.bones = model.bones;
-            vertex_state |= D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            slot.buffers.weights = upload_buffer(device, list.Get(), model.skin.data(),
-                static_cast<UINT>(model.skin.size() * sizeof(SkinWeights)),
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, staging[i].weights);
-            slot.skinned = dx12::buffer(device, vb_size, D3D12_HEAP_TYPE_DEFAULT,
-                                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            const auto bytes = slot.bones.size() * sizeof(BoneMatrix);
+            upload.weights = plan_buffer(static_cast<UINT>(model.skin.size() * sizeof(SkinWeights)));
+            memory_.default_bytes += dx12::buffer_allocation_size(device, upload.vertices.bytes,
+                                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            const auto bytes = model.bones.size() * sizeof(BoneMatrix);
             if (bytes > palette_stride_) palette_stride_ = bytes;
         }
-        slot.buffers.vertices = upload_buffer(device, list.Get(), model.vertices.data(), vb_size,
-                                             vertex_state, staging[i].vertices);
-        slot.buffers.indices = upload_buffer(device, list.Get(), model.indices.data(), ib_size,
-            D3D12_RESOURCE_STATE_INDEX_BUFFER, staging[i].indices);
-        slot.buffers.texture = dx12::upload_texture(device, list.Get(), resources.assets[model.texture], cpu,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, staging[i].texture);
-        const auto format = slot.buffers.texture->GetDesc().Format;
+        upload.texture = dx12::plan_texture(device, resources.assets[model.texture], staging_size);
+        memory_.default_bytes += dx12::allocation_size(device, upload.texture.desc);
+    }
+    const auto palette_size = palette_count * palette_stride_;
+    if (palette_size) memory_.palette_bytes = dx12::buffer_allocation_size(device, palette_size,
+                                                                          D3D12_RESOURCE_STATE_GENERIC_READ);
+    memory_.staging_bytes = dx12::buffer_allocation_size(device, staging_size, D3D12_RESOURCE_STATE_GENERIC_READ);
+    memory_.budget = dx12::memory_budget(device);
+    memory_.budget.require(memory_.default_bytes, memory_.palette_bytes + memory_.staging_bytes, gpu_budget);
+
+    slots_.resize(models.size());
+    root_ = character_root(device);
+    pipeline_ = character_pipeline(device, root_.Get());
+    heap_ = dx12::create_srv_heap(device, static_cast<UINT>(models.size()));
+    const auto stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    auto cpu = heap_->GetCPUDescriptorHandleForHeapStart();
+    auto gpu = heap_->GetGPUDescriptorHandleForHeapStart();
+
+    ComPtr<ID3D12CommandAllocator> allocator;
+    auto list = dx12::create_direct_list(device, allocator, nullptr);
+    const dx12::UploadBuffer staging(device, staging_size);
+    for (std::size_t i = 0; i < models.size(); ++i) {
+        const auto& model = models[i];
+        const auto& upload = uploads[i];
+        auto& slot = slots_[i];
+        auto vertex_state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+        if (!model.bones.empty()) {
+            slot.bones = model.bones;
+            vertex_state |= D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            slot.buffers.weights = upload_buffer(device, list.Get(), model.skin.data(), upload.weights,
+                                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, staging);
+            slot.skinned = dx12::buffer(device, upload.vertices.bytes, D3D12_HEAP_TYPE_DEFAULT,
+                                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+        slot.buffers.vertices = upload_buffer(device, list.Get(), model.vertices.data(), upload.vertices,
+                                             vertex_state, staging);
+        slot.buffers.indices = upload_buffer(device, list.Get(), model.indices.data(), upload.indices,
+                                            D3D12_RESOURCE_STATE_INDEX_BUFFER, staging);
+        slot.buffers.texture = dx12::upload_texture(device, list.Get(), upload.texture, cpu,
+                                                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, staging);
+        const auto format = upload.texture.desc.Format;
         slot.srgb = format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
                     format == DXGI_FORMAT_BC1_UNORM_SRGB || format == DXGI_FORMAT_BC2_UNORM_SRGB ||
                     format == DXGI_FORMAT_BC3_UNORM_SRGB || format == DXGI_FORMAT_BC7_UNORM_SRGB;
-        slot.vertex_view = {slot.buffers.vertices->GetGPUVirtualAddress(), vb_size, sizeof(MeshVertex)};
-        slot.index_view = {slot.buffers.indices->GetGPUVirtualAddress(), ib_size, DXGI_FORMAT_R32_UINT};
+        slot.vertex_view = {slot.buffers.vertices->GetGPUVirtualAddress(), upload.vertices.bytes, sizeof(MeshVertex)};
+        slot.index_view = {slot.buffers.indices->GetGPUVirtualAddress(), upload.indices.bytes, DXGI_FORMAT_R32_UINT};
         slot.index_count = static_cast<UINT>(model.indices.size());
         slot.srv = gpu;
         cpu.ptr += stride;
         gpu.ptr += stride;
     }
-    if (palette_stride_) {
+    if (palette_size) {
         skinner_.emplace(device);
-        palettes_ = dx12::buffer(device, palette_count * palette_stride_, D3D12_HEAP_TYPE_UPLOAD,
-                                 D3D12_RESOURCE_STATE_GENERIC_READ);
+        palettes_ = dx12::buffer(device, palette_size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
         const D3D12_RANGE no_read{};
         dx12::check(palettes_->Map(0, &no_read, &mapped_), "Map bone palettes");
     }

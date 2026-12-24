@@ -1,5 +1,6 @@
 #include "dx12_view.hpp"
 
+#include <chrono>
 #include <cstring>
 #include <stdexcept>
 
@@ -7,13 +8,12 @@ namespace apmod {
 using dx12::check;
 
 Dx12View::Dx12View(HWND window, bool warp, const ResidentSet& resources,
-                   const std::array<CharacterModel, 2>& models)
-    : device_(dx12::create_device(warp, adapter_)) {
+                   const std::vector<CharacterModel>& models, UINT64 gpu_budget)
+    : device_(dx12::create_device(warp, adapter_)), gpu_budget_(gpu_budget) {
     D3D12_COMMAND_QUEUE_DESC queue_desc{};
     queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     check(device_->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue_)), "CreateCommandQueue");
     check(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)), "CreateFence");
-    characters_.emplace(device_.Get(), queue_.Get(), resources, models);
 
     constexpr auto format = DXGI_FORMAT_R8G8B8A8_UNORM;
     const UINT count = window ? static_cast<UINT>(targets_.size()) : 1;
@@ -71,10 +71,42 @@ Dx12View::Dx12View(HWND window, bool warp, const ResidentSet& resources,
     check(device_->CreateCommandList(0, queue_desc.Type, targets_[0].allocator.Get(), nullptr,
                                      IID_PPV_ARGS(&list_)), "CreateCommandList");
     check(list_->Close(), "Close initial command list");
+    // Query the remaining character budget after the view has allocated its render targets.
+    characters_ = std::make_unique<Dx12Characters>(device_.Get(), queue_.Get(), resources, models, gpu_budget);
 }
 
 Dx12View::~Dx12View() {
     if (fence_->GetCompletedValue() < submitted_) fence_->SetEventOnCompletion(submitted_, nullptr);
+}
+
+bool Dx12View::start_reload(std::function<CharacterBatch()> load) {
+    if (reload_busy()) return false;
+    // DXGI already counts the live resources; the explicit peak cap must count them too.
+    const auto remaining = gpu_budget_ - memory().resident_bytes();
+    pending_ = std::async(std::launch::async,
+        [load = std::move(load), device = device_, count = characters_->size(), remaining] {
+            auto batch = load();
+            if (batch.models.size() != count) throw std::runtime_error("preview slot count changed");
+            D3D12_COMMAND_QUEUE_DESC desc{};
+            desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            Ptr<ID3D12CommandQueue> uploads;
+            check(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&uploads)), "Create upload queue");
+            return std::make_unique<Dx12Characters>(device.Get(), uploads.Get(), batch.resources, batch.models, remaining);
+        });
+    return true;
+}
+
+bool Dx12View::poll_reload() {
+    if (retired_ && fence_->GetCompletedValue() >= retire_after_) retired_.reset();
+    if (!pending_.valid() || pending_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+    auto next = pending_.get();
+    // The upload fence covers only the new set. Draws using the old one may still be queued.
+    if (fence_->GetCompletedValue() < submitted_) {
+        retire_after_ = submitted_;
+        retired_ = std::move(characters_);
+    }
+    characters_ = std::move(next);
+    return true;
 }
 
 void Dx12View::begin(Target& target) {
