@@ -6,6 +6,8 @@ out/
 *.exe
 *.pdb
 *.ilk
+*.pyc
+__pycache__/
 
 # IDE / OS
 .vs/

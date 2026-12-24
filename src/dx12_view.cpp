@@ -188,8 +188,8 @@ Dx12View::Captures Dx12View::capture_switch(std::array<float, 3> poses, std::arr
     const auto desc = target.color->GetDesc();
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
     device_->GetCopyableFootprints(&desc, 0, 1, 0, &layout, nullptr, nullptr, nullptr);
-    const auto pitch = layout.Footprint.RowPitch;
-    const UINT64 frame_bytes = static_cast<UINT64>(pitch) * size;
+    const auto row_pitch = layout.Footprint.RowPitch;
+    const UINT64 frame_bytes = static_cast<UINT64>(row_pitch) * size;
     Captures frames;
     auto readback = dx12::buffer(device_.Get(), frame_bytes * frames.size(), D3D12_HEAP_TYPE_READBACK,
                                  D3D12_RESOURCE_STATE_COPY_DEST);
@@ -219,7 +219,7 @@ Dx12View::Captures Dx12View::capture_switch(std::array<float, 3> poses, std::arr
     for (std::size_t i = 0; i < frames.size(); ++i) {
         const auto* start = static_cast<const std::uint8_t*>(mapped) + i * frame_bytes;
         for (UINT y = 0; y < size; ++y) {
-            std::memcpy(frames[i].data() + y * size, start + y * pitch, size * sizeof(std::uint32_t));
+            std::memcpy(frames[i].data() + y * size, start + y * row_pitch, size * sizeof(std::uint32_t));
         }
     }
     const D3D12_RANGE no_write{0, 0};
