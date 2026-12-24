@@ -32,6 +32,7 @@ public:
     const SkinStats& skin_stats() const { return characters_->stats(); }
     const CharacterMemory& memory() const { return characters_->memory(); }
     bool rigged(std::size_t slot) const { return characters_->rigged(slot); }
+    std::size_t part_count(std::size_t slot) const { return characters_->part_count(slot); }
     bool reload_busy() const { return pending_.valid() || retired_; }
     bool start_reload(std::function<CharacterBatch()> load);
     bool poll_reload();
