@@ -12,18 +12,45 @@ apmod 面向 Windows 版《蓝色星原：旅谣》（Azur Promilia）。我们�
 
 ## 当前能用到哪一步
 
-**无需安装游戏，就能在 Windows DX12 窗口播放两套原创角色的骨骼动作，暂停、旋转并切换角色。** 也可以输入绘制条件，检查缓存是否选对外观。尚不能启动蓝原或在游戏中替换外观，完整的桌面管理器也还未实现。
+**无需安装游戏，就能在 Windows 桌面管理器中导入、搜索、检查和启停外观。** 独立的 DX12 预览窗口可以播放两套原创角色的骨骼动作，暂停、旋转并切换角色。Windows 管理器和命令行都能请求 Unity 使用 DX12，并核对这次启动的日志。尚未验证蓝原客户端是否支持此启动方式，也不能在游戏中替换外观。
 
 | 已实现 | 能验证什么 | 还不能验证什么 |
 | --- | --- | --- |
-| 命令行管理 | 扫描 INI、按映射表归类、诊断资源、启停目录、保存和撤销预设 | 游戏内实时换装、完整的蓝原 Mod 格式兼容性 |
-| Unity 日志检查 | 离线识别 DX11 / DX12，指出对应日志行 | 自动关联本次启动、确认游戏内 Mod 已生效 |
-| 内存预加载 | 对所选 Mod 的文件去重、检查预算、解析 DDS，随后从内存切换资源集合 | 显存预算、游戏内资源调度 |
-| Windows DX12 角色预览 | 静态模型、四权重 GPU 蒙皮、姿态复用、A → B → A 像素回读 | 游戏动画、蒙皮格式、多材质和蓝原实机替换 |
+| Windows 桌面管理器 | 目录导入、搜索筛选、单套 3D 预览与双套对比、受保护启停、回收与恢复、预设切换与撤销、备份与合并恢复、文件完整性检查 | 游戏内实时换装、完整的蓝原 Mod 格式兼容性 |
+| 命令行管理 | 批量脚本调用、操作预演、资源诊断和清单比对 | 运行中更新游戏资源 |
+| Unity 启动与日志检查 | Windows 桌面和命令行请求 DX12，按本次启动的独立日志识别 DX11 / DX12 和证据行；也支持离线检查 | 蓝原客户端的启动兼容性、游戏内 Mod 是否生效 |
+| 内存预加载 | 对所选 Mod 的文件去重、检查文件预算、解析 DDS，随后从内存切换资源集合 | 游戏内资源调度 |
+| Windows DX12 角色预览 | 上传前检查显存预算、共享上传暂存区、静态模型、四权重 GPU 蒙皮、姿态复用、预览内 `F5` 异步重载、A → B → A 像素回读 | 游戏内显存占用、游戏动画、蒙皮格式、多材质和蓝原实机替换 |
 | 绘制匹配缓存 | 用 Hash、起始索引和索引数选中预加载的外观，缓存命中及未匹配结果 | 游戏资源标识、动态 INI 分支、真实绘制流的命中率 |
 | Windows DX12 纹理微基准 | 在硬件或 WARP 上交替绑定两张贴图，核对 GPU 回读结果 | 游戏帧率损失、切人时的帧时间峰值 |
 
 下一步用真实蓝原 Mod 样例确认角色部件和资源布局，再做客户端对照测试。详见[架构与性能验收](docs/architecture.md)。
+
+## 在 Windows 桌面管理外观
+
+双击新构建的 `apmod_manager.exe`，点击“打开 Mod 库”选择包含各套外观的根目录（也可以是空目录）。也可以从 PowerShell 启动并指定可选的角色映射表：
+
+```powershell
+.\apmod_manager.exe .\Mods
+.\apmod_manager.exe .\Mods --catalog .\catalog.txt
+```
+
+- **导入外观**：选择库外已解压的单套 Mod 目录，核对来源和目标库后再确认。会复制整个目录，导入后默认禁用，不修改下载源。只导入可信文件。
+- **查找与诊断**：在搜索框输入名称，或加载下方说明的 Hash 角色映射表后搜索角色。可按启停状态或“有问题”筛选，选中行后查看实际目录、资源问题、冲突和按键。
+- **启停**：界面启用时始终检查目标组合，冲突、缺失和空资源会阻止启用。禁用可以直接操作。手动改过文件后按 `F5` 重新解析。启停只更改外观目录名，不会改变正在运行的游戏。
+- **回收与恢复**：选中外观，点击“移入回收区”并核对目录。点击右上角的“回收区”可选中一套外观，恢复后仍为禁用。同名时不会覆盖，回收不会释放磁盘空间。按钮数字是当前库中的回收数量。
+- **外观预设**：输入名称后点“保存当前组合”，记录全库的启停状态，不只保存搜索结果。覆盖同名预设需再次确认。选中预设点“预览切换”，核对完整改名清单后再确认；“预览撤销”可回退最近一次切换。两种操作都会复查目标组合，若确认时清单已变，请重新预览。关闭窗口不会执行尚未确认的切换。
+- **备份与恢复**：在“外观预设”里点“备份全部”，保存为库外新的 `.apbak` 文件。备份不含外观文件或撤销记录。点“恢复备份”核对新增、同名替换、内容相同和仅本地保留的预设，确认后才写入，不会切换外观。若备份或本地预设已变，请重新预览。本地预设损坏时，“确认修复”会先另存 `.damaged` 原件，已有副本不会被覆盖。
+- **文件校验**：确认文件可信后，点击列表下方的“文件校验”→“保存清单”，选一个库外的新文件（`.apcheck`）。以后用“比对清单”查看新增、修改和缺失的文件。校验包含已禁用的外观，不受搜索和筛选影响，单纯启停不算修改。扫描中可点“停止并关闭”。清单与命令行通用，不含文件内容，不能用来修复外观。
+- **3D 预览**：选中一套[支持的模型](#用自己的模型预览)，点击“3D 预览”。禁用的外观也能看，不改变启停状态。默认使用硬件 DX12，也可勾选“软件 (WARP)”。左键横拖或按左右方向键旋转，`R` 复位，有骨骼时按 `P` 暂停或继续，`F5` 异步重载当前外观，`Esc` 退出。加载完成后可继续操作管理器；修改文件后可直接在预览窗按 `F5` 刷新，校验或显存超限时保留原外观。
+- **对比预览**：在主列表选中第一套，点击“对比预览”，从全库按名称、目录或角色搜索第二套，点“开始对比”。不会改变主列表的筛选、选中项或外观启停状态。两套资源文件合计上限为 512 MiB。按 `1` / `2` 指定外观或按空格来回切换，视角和暂停姿态保持不变；按 `F5` 会一起异步重载两套外观，任一套失败则保留原画面。
+
+右下角的 **DX12 启动…** 不需要打开 Mod 库，也不会加载外观。有两种用法：
+
+- **选择程序…**：仅选择可信且允许直接运行的本地 Unity 程序。核对完整路径和参数后点“确认启动”。管理器会显示进程 ID 与本次日志位置，最多等待 60 秒，给出 DX12、DX11 或无法确认的结果。点“停止检查并关闭”不会结束已启动的客户端。
+- **检查日志…**：如果游戏要求通过官方启动器进入，请照常启动，等画面出现后选择本次的 `Player.log`。离线检查不启动程序，也不能判断所选日志是否来自当前进程。即使程序已经退出，日志仍可能显示 DX12。
+
+离屏回放仍使用命令行。以下早期演示包不含管理器。
 
 ## 不装游戏，先试一次 DX12 角色切换
 
@@ -33,7 +60,7 @@ apmod 面向 Windows 版《蓝色星原：旅谣》（Azur Promilia）。我们�
 .\apmod.exe .\Mods preview Nova Ember
 ```
 
-默认播放星空法师 Nova 的动作。按 `P` 暂停或继续，`空格` 切换角色，`1` / `2` 直接选择 Nova / 狐耳护卫 Ember。按住鼠标左键横拖或按左右方向键旋转，`R` 回到正面，`Esc` 退出。暂停后切换仍保留姿态和观察角度，磁盘上的 `DISABLED_Ember` 不会被启用。旧版静态模型也能预览，但不会播放动作。
+默认播放星空法师 Nova 的动作。按 `P` 暂停或继续，`空格` 切换角色，`1` / `2` 直接选择 Nova / 狐耳护卫 Ember。按住鼠标左键横拖或按左右方向键旋转，`R` 回到正面，`F5` 异步重载当前目录的更新文件，`Esc` 退出。暂停后切换仍保留姿态和观察角度，磁盘上的 `DISABLED_Ember` 不会被启用。旧版静态模型也能预览，但不会播放动作。
 
 ### 验证蒙皮与切换
 
@@ -82,27 +109,44 @@ ctest --test-dir build -C Release --output-on-failure
 .\build\Release\apmod.exe   # 使用 Visual Studio 生成器时，查看命令用法
 ```
 
-Windows 测试包含 WARP 像素回读，需要系统提供 D3D12、DXGI 和 D3DCompiler 47。CMake 找到 Python 3 时还会用两套原创样例运行完整预览测试。要自己生成样例，在项目根目录运行：
+Windows 测试包含临时库的原生窗口操作（会短暂弹出确认框）、模拟 Unity 进程的启动和日志检查，以及 WARP 像素回读，需要系统提供 D3D12、DXGI 和 D3DCompiler 47。CMake 找到 Python 3 时还会用两套原创样例运行完整预览测试。要自己生成样例，在项目根目录运行：
 
 ```powershell
 python .\tools\make_character_demo.py .\Mods
+.\build\Release\apmod_manager.exe .\Mods    # 选中任意一套，点击“3D 预览”
 .\build\Release\apmod.exe .\Mods preview Nova Ember
 ```
 
 生成器只用 Python 标准库，不会覆盖已有同名样例。两套角色共用合成 Hash `a9d00001`，用网格索引数区分，专供回放测试，不对应游戏资源。
 
-### WSL / Linux（G++ 和 Make）
+### WSL / Linux（G++、Make 和 OpenSSL 开发库）
+
+Linux 通过 OpenSSL 的 libcrypto 计算 SHA-256，Ubuntu 需要 `libssl-dev`。Windows 直接使用系统自带的 CNG。
 
 ```bash
 make test
 ./build/apmod      # 查看命令用法
 ```
 
-Linux 版支持目录管理、解析和 CPU 基准，不支持 `preview` 或 `bench --dx12`。下文用 `apmod` 代表编译出的可执行文件。
+Linux 版支持目录管理、解析和 CPU 基准，不支持 `preview`、`bench --dx12` 或 `launch-dx12`。下文用 `apmod` 代表编译出的可执行文件。
 
 ## 核对 Unity 是否使用 DX12
 
-在客户端完成图形初始化后，传入**本次启动**的 Unity 日志，而不是 Mod 目录。Windows 和 Linux 都可以只读检查，也可以检查复制出来的日志：
+### 启动并检查（Windows）
+
+仅用于**可信且允许直接运行**的本地 Unity Player。将下面的示例路径换成程序本身，不要选下载的 Mod 或更新器。若游戏要求从官方启动器进入，请使用下方的离线检查。该命令不会加载外观，也不会改写游戏的启动配置。
+
+```powershell
+.\apmod.exe "C:\Games\Example\Example.exe" launch-dx12 --timeout 60
+```
+
+- 程序旁需有 `UnityPlayer.dll` 和同名的 `Example_Data` 目录。目录结构不是安全认证。
+- apmod 请求 `-force-d3d12`，并通过 `-logFile` 指定 `%LOCALAPPDATA%\apmod\launches\<本次目录>\Player.log`。命令行打印进程 ID 和日志路径。每次新建目录，不读取旧日志；退出后可自行清理不再需要的日志。
+- `--timeout` 可省略，默认等 60 秒，可设为 1–600 秒。核实 DX12 返回 0；回退到 DX11、启动失败、进程提前退出或超时未能确认返回 1；参数错误返回 2。检查结束不会关闭客户端。实时检查只读不超过 8 MiB、末行已换行的日志，必要时可在退出后离线复核。
+
+### 离线检查（Windows / Linux）
+
+在客户端完成图形初始化后，传入**本次启动**的 Unity 日志，而不是 Mod 目录。也可以只读检查复制出来的日志：
 
 ```powershell
 .\apmod.exe .\Player.log check-dx12
@@ -115,10 +159,17 @@ Linux 版支持目录管理、解析和 CPU 基准，不支持 `preview` 或 `be
 ## 用自己的模型预览
 
 ```powershell
-apmod <mods_dir> preview <mod_a> <mod_b> [--warp] [--pose <-1..1>] [--capture <new_dir>]
+apmod <mods_dir> preview <mod_a> <mod_b> [--warp] [--gpu-budget-mib <n>] [--pose <-1..1>] [--capture <new_dir>]
 ```
 
-选两个不同的 Mod。每个目录的有效 INI 必须用 `[Resource*]` 的 `filename` 引用**一张 DDS 漫反射贴图**和**一份网格**。预览只读取所选 Mod，文件内容合计上限为 512 MiB。以下是单材质 OBJ 的最小配置：
+管理器可选单套预览或两套对比，命令行 `preview` 需选两个不同的 Mod。两种入口都只加载所选 Mod，分两步检查预算：
+
+- **文件**：读取前检查资源文件合计是否超过 512 MiB。
+- **GPU**：上传前按设备要求的实际分配大小检查 DXGI 当前剩余预算。命令行可用 `--gpu-budget-mib 16` 额外限制角色上传峰值（整数 1–16384 MiB，交互、截图和 `--bench-skin` 都适用）。超限时报告所需和可用字节数，不显示预览窗口，也不创建截图目录。
+
+命令行按字节报告 `resident`（角色常驻资源，包括骨骼矩阵）、`staging`（上传时共享的临时缓冲）和 `peak`（两者之和）。这不含渲染目标、截图读回和驱动开销，不是进程显存峰值。统一内存设备（`uma=1`）只看 `local_available`，其他设备还会单独检查传输用的 `nonlocal_available`。剩余预算是上传前的快照，不会为预览预留内存。
+
+每个目录的有效 INI 必须用 `[Resource*]` 的 `filename` 引用**一张 DDS 漫反射贴图**和**一份网格**。以下是单材质 OBJ 的最小配置：
 
 ```ini
 [ResourceMesh]
@@ -153,12 +204,20 @@ filename = outfit.dds
 ```bash
 apmod <mods_dir> list                 # 列出所有 Mod 及开关状态
 apmod <mods_dir> check                # 扫描已启用 Mod 的 .ini 冲突（有冲突退出码为 1）
-apmod <mods_dir> enable <mod_name>    # 启用 Mod（安全去除 DISABLED_ 前缀）
-apmod <mods_dir> disable <mod_name>   # 禁用 Mod（安全添加 DISABLED_ 前缀）
+apmod <mods_dir> install <source_dir> [--dry-run] # 复制已解压的 Mod，默认禁用
+apmod <mods_dir> enable <mod_name> [--check] [--dry-run] # 启用，可先核对目标组合
+apmod <mods_dir> disable <mod_name> [--dry-run]   # 禁用 Mod
+apmod <mods_dir> uninstall <mod_name> [--dry-run] # 移入当前库的回收区
+apmod <mods_dir> trash                # 列出可恢复的 Mod
+apmod <mods_dir> restore <mod_name> [--dry-run]   # 恢复为禁用状态
 apmod <mods_dir> preset save <name>   # 保存当前启停状态，同名则更新
 apmod <mods_dir> preset list          # 列出当前 Mod 库的预设
 apmod <mods_dir> preset apply <name> [--dry-run]  # 应用或只预览改名清单
 apmod <mods_dir> preset undo [--dry-run]          # 撤销或预览撤销上一次预设切换
+apmod <mods_dir> preset backup <new_file>         # 备份全部已保存预设
+apmod <mods_dir> preset restore <file> [--replace] [--dry-run] # 合并备份，不切换 Mod
+apmod <mods_dir> integrity save <new_file>        # 保存文件校验清单
+apmod <mods_dir> integrity check <file>           # 报告新增、修改和缺失的文件
 apmod <mods_dir> scan [--catalog <file>] [--cache <file> | --no-cache]
                                       # 增量扫描 Mod 库（资产计数、角色归类、健康状态与缓存命中）
 apmod <mods_dir> doctor [--catalog <file>] [--cache <file> | --no-cache]
@@ -166,6 +225,25 @@ apmod <mods_dir> doctor [--catalog <file>] [--cache <file> | --no-cache]
 apmod <mods_dir> inspect <mod_name> [--catalog <file>] [--cache <file> | --no-cache]
                                       # 查看单个 Mod 的 Override / Resource / Key / Constants 详情
 ```
+
+`scan`、`doctor`、`inspect` 默认按 Mod 库路径隔离索引缓存。`--cache` 应指向库外的新文件或已有 apmod 索引，不要指定 Mod 文件或 Hash 表。缓存被占用、无法识别或不能写入时会提示 `cache not updated`，不影响扫描结果和诊断退出码。`--no-cache` 不读写缓存，适合在手动修改 INI 后强制复查。
+
+## 安装与恢复
+
+先解压到 Mod 库外，再指定单套外观所在的文件夹。下面的命令不会修改下载目录：
+
+```bash
+apmod ./Mods install ./Downloads/Nova --dry-run
+apmod ./Mods install ./Downloads/Nova
+apmod ./Mods enable Nova --check
+apmod ./Mods uninstall Nova
+apmod ./Mods trash
+apmod ./Mods restore Nova
+```
+
+- `install` 要求源与库互不包含，拒绝链接、目录联接和特殊文件。在复制前和复制到 `.apmod-install` 后，均会检查有效 INI 是否包含可识别的条目，以及其中的静态文件引用是否越界、缺失或为空。成功才改名为 `DISABLED_名称`，不覆盖同名 Mod。仅导入可信来源的目录，静态检查不代表内容安全或游戏兼容。
+- `enable --check` 检查启用后的组合，有 Hash 冲突或静态资源错误就不改名。单独的 `enable` 仍只改名。`--dry-run` 不写盘，不能预判磁盘空间或写入权限问题。
+- `uninstall` 将整套目录移到库内 `.apmod-trash/名称`，不删除文件、也不释放空间。每个名称只保留一份，重名会停止。用 `trash` 显示的名称恢复，恢复后仍需手动启用。不要在安装或切换期间同时修改目录。
 
 ## 常驻资源与 DX12 测试
 
@@ -179,7 +257,7 @@ apmod ./Mods bench A B --dx12 --warp
 
 - `Preload`：只预加载所选 Mod 的静态文件引用。按规范路径去重，合计文件内容超过预算则在读取资源前返回错误。默认 512 MiB，可设 1–16384 MiB；不含元数据和 GPU 内存。非 DDS 文件按原始字节保存。
 - `CPU selection+touch`：交替选择两套内存资源，读取每个文件的首尾字节。默认 10000 次，可设 2–100000 次。每批最多 64 次；`p50_ns`、`p99_ns` 和 `max_ns` 是各批次单次平均耗时的分位数及最大值，不是单次延迟峰值。
-- `--dx12`：仅 Windows，各取第一张 DDS 的最高分辨率层，上传一次，交替绑定后用计算着色器读取左上角像素。`gpu_ms` 是整批 GPU 命令的时间，不包含上传、回读；像素输出按 `0xAABBGGRR` 打包，sRGB 采样会转为线性值。`--warp` 使用软件渲染，只用于验证正确性。
+- `--dx12`：仅 Windows，各取第一张 DDS 的最高分辨率层，另行检查 DXGI 预算，用共享暂存区上传一次，交替绑定后用计算着色器读取左上角像素。`gpu_ms` 是整批 GPU 命令的时间，不包含上传、回读；像素输出按 `0xAABBGGRR` 打包，sRGB 采样会转为线性值。`--warp` 使用软件渲染，只用于验证正确性。
 - 支持传统及 DX10 头的单张二维 DDS：RGBA8、BGRA8、BC1–5、BC7 的 UNORM 和适用的 sRGB 变体。立方体、数组、损坏或截断的 DDS 会报错。
 
 `bench` 不绘制角色模型，也不包含游戏帧调度和真实场景切换，不能换算为游戏帧率损失。
@@ -195,9 +273,24 @@ apmod ./Mods preset apply 日常
 apmod ./Mods preset undo
 ```
 
-- 预设只切换保存过的 Mod，后来新增的保持原状。若有缺失、去掉禁用前缀后重名、目标路径被占用，或切换后的启用组合存在 Hash 冲突，则不执行改名。
-- `--dry-run` 不写入目录或状态文件。`undo` 只恢复最近一次实际切换的目录，不撤销独立的 `enable` / `disable`；若这些目录已被手动改名则拒绝撤销。撤销按原样恢复，即使原组合存在冲突。
+- 预设只切换保存过的 Mod，后来新增的保持原状。若有缺失、去掉禁用前缀后重名、目标路径被占用，或切换后的启用组合存在 Hash 冲突、越界路径、缺失或空资源，则不执行改名。
+- `--dry-run` 不写入目录或状态文件。`undo` 只恢复最近一次实际切换的目录，不撤销独立的 `enable` / `disable`；若这些目录已被手动改名则拒绝撤销。命令行 `undo` 按原样恢复，即使原组合存在冲突；桌面管理器的撤销会重新检查冲突和资源，发现问题时不改名。
 - 每个 Mod 库独立保存状态。Windows 使用 `%APPDATA%/apmod`，Linux 使用 `$XDG_DATA_HOME/apmod`（默认 `~/.local/share/apmod`），不在游戏目录中写入预设。
+
+## 备份预设和检查文件
+
+```bash
+apmod ./Mods preset backup ./looks.apbak
+apmod ./Mods preset restore ./looks.apbak --dry-run
+apmod ./Mods preset restore ./looks.apbak
+apmod ./Mods integrity save ./files.apcheck
+apmod ./Mods integrity check ./files.apcheck
+```
+
+- 两种文件都要保存到 **Mod 库外的已有目录**，不得覆盖原文件。备份只包含已保存的预设，不包含 Mod 文件、绝对路径或撤销记录。恢复会合并预设，不改启停状态；缺少的 Mod 要在应用预设前自行装回。
+- 同名且内容相同的预设跳过，内容不同则整批不写入。先加 `--replace --dry-run` 查看替换清单，确认后去掉 `--dry-run`。如果本地预设文件无法解析，`--replace` 会先另存 `.damaged` 副本；副本已存在则停止。不要把预设恢复和回收区的 `restore` 混用。
+- 校验清单记录每个 Mod 内所有普通文件的相对路径和 SHA-256，包括禁用和隐藏的子项。忽略库顶层的隐藏目录和散放文件，拒绝链接和同名 Mod。正常启停不算内容变化。检查不写盘，发现新增、修改、缺失或读取错误返回 1，全部一致返回 0。
+- 备份和清单各限 64 MiB 正文，带校验值用于识别意外损坏，不验证发布者身份。请在确认文件可信时创建清单，并单独保存原始文件；清单本身不能修复数据。
 
 ## Hash 角色映射表
 
